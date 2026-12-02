@@ -338,13 +338,39 @@ namespace {
 //  - ATTRIB 後の APDU は ISO-DEP (I-block) フレーミング必須。NFCBFileSystem の
 //    構築副作用で activatedPICC の FWI/FSC から isoDEP config を設定し、
 //    AlcoholChecker (NfcReader.kt) 実績のバイト列を transceiveAPDU で送る
-// 免許証として読みにいく FWI の下限 (ATQB の Protocol Info)。実測は免許証 = 12 / スマホの HCE = 7。
-// **12 にしない** — 北九州の Vein Station で、かざした免許証が FWI 12 未満で -8 に落ち、一切読めなかった
-// (2026-12-02)。免許証の IC は交付元・世代で違いうるので、弾くのはスマホ (7) 以下だけにする
+// 免許証として読みにいく FWI の下限 (ATQB の Protocol Info)。実測 (2026-12-02 時点):
+//   - 免許証 (北海道で測ったもの) = proto B3 81 C1 → FWI 12
+//   - 免許証 (北九州の Vein Station で読んだもの) = proto 91 81 B1 → FWI 11
+//   - スマホの HCE = proto 80 81 71 → FWI 7
+// **12 にしない** — 下限 12 のとき、北九州の免許証 (FWI 11) が -8 に落ち一切読めなかった (#378)。
+// 免許証の IC は交付元・世代で違うので、弾くのはスマホ (7) 以下だけにする
 constexpr uint8_t kLicenseFwiMin = 8;
-// 実測の免許証 (12) と違う FWI の Type-B は ATQB をログに残す (読みにいく・弾くの両方)。
-// 交付元ごとの値をここから拾い、下限を見直す材料にする
-constexpr uint8_t kLicenseFwiSeen = 12;
+
+// 実測済みの免許証の FWI。これ以外の Type-B は ATQB をログに残し、下限を見直す材料にする
+bool is_known_license_fwi(uint8_t fwi)
+{
+    return fwi == 11 || fwi == 12;
+}
+
+// 最後にログに出した ATQB の protocol 3 バイト。カードを置いている間は 0.1 秒ごとに WUPB が
+// 通るので、同じカードを置いたままだと毎周同じ行が出て記録のリングを押し流す (3 秒で 37 行、
+// 2026-12-02)。**カードが離れた (WUPB 無応答) ら忘れる** — 次にかざしたときはまた出す
+uint8_t g_last_logged_proto[3] = {};
+bool g_atqb_logged             = false;
+
+void log_unknown_atqb_once(const uint8_t* proto, uint8_t fwi)
+{
+    if (is_known_license_fwi(fwi)) {
+        return;
+    }
+    if (g_atqb_logged && std::memcmp(g_last_logged_proto, proto, sizeof(g_last_logged_proto)) == 0) {
+        return;
+    }
+    std::memcpy(g_last_logged_proto, proto, sizeof(g_last_logged_proto));
+    g_atqb_logged = true;
+    ESP_LOGW("nfc_shim", "ATQB proto=%02X %02X %02X FWI=%u (%s)", proto[0], proto[1], proto[2],
+             static_cast<unsigned>(fwi), fwi < kLicenseFwiMin ? "reject" : "try license");
+}
 
 int try_read_license_once(char* out_issue, char* out_expiry)
 {
@@ -363,13 +389,11 @@ int try_read_license_once(char* out_issue, char* out_expiry)
         m5::nfc::b::PICC probe{};
         uint16_t len = m5::nfc::b::ATQB_LENGTH;
         if (!g_nfc_b->wakeup(probe.atqb, len)) {
+            g_atqb_logged = false;  // カードが離れた。次にかざしたらまたログに出す
             return -2;  // WUPB 無応答 = カード無し (select() の WUPB 失敗と同じ扱い)
         }
         const uint8_t fwi = (probe.protocol[2] >> 4) & 0x0F;
-        if (fwi != kLicenseFwiSeen) {
-            ESP_LOGW("nfc_shim", "ATQB proto=%02X %02X %02X FWI=%u (%s)", probe.protocol[0], probe.protocol[1],
-                     probe.protocol[2], static_cast<unsigned>(fwi), fwi < kLicenseFwiMin ? "reject" : "try license");
-        }
+        log_unknown_atqb_once(probe.protocol, fwi);
         if (fwi < kLicenseFwiMin) {
             rf_field_off_for(kNotLicenseFieldOffMs);  // 直後の F でスマホが FeliCa に応答するように
             return -8;  // 免許証以外の Type-B (ATQB の FWI)
