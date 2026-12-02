@@ -338,8 +338,13 @@ namespace {
 //  - ATTRIB 後の APDU は ISO-DEP (I-block) フレーミング必須。NFCBFileSystem の
 //    構築副作用で activatedPICC の FWI/FSC から isoDEP config を設定し、
 //    AlcoholChecker (NfcReader.kt) 実績のバイト列を transceiveAPDU で送る
-// 免許証プロファイルの FWI 下限 (ATQB の Protocol Info、実機で免許証 = 12 / スマホの HCE = 7)
-constexpr uint8_t kLicenseFwiMin = 12;
+// 免許証として読みにいく FWI の下限 (ATQB の Protocol Info)。実測は免許証 = 12 / スマホの HCE = 7。
+// **12 にしない** — 北九州の Vein Station で、かざした免許証が FWI 12 未満で -8 に落ち、一切読めなかった
+// (2026-12-02)。免許証の IC は交付元・世代で違いうるので、弾くのはスマホ (7) 以下だけにする
+constexpr uint8_t kLicenseFwiMin = 8;
+// 実測の免許証 (12) と違う FWI の Type-B は ATQB をログに残す (読みにいく・弾くの両方)。
+// 交付元ごとの値をここから拾い、下限を見直す材料にする
+constexpr uint8_t kLicenseFwiSeen = 12;
 
 int try_read_license_once(char* out_issue, char* out_expiry)
 {
@@ -360,7 +365,12 @@ int try_read_license_once(char* out_issue, char* out_expiry)
         if (!g_nfc_b->wakeup(probe.atqb, len)) {
             return -2;  // WUPB 無応答 = カード無し (select() の WUPB 失敗と同じ扱い)
         }
-        if (((probe.protocol[2] >> 4) & 0x0F) < kLicenseFwiMin) {
+        const uint8_t fwi = (probe.protocol[2] >> 4) & 0x0F;
+        if (fwi != kLicenseFwiSeen) {
+            ESP_LOGW("nfc_shim", "ATQB proto=%02X %02X %02X FWI=%u (%s)", probe.protocol[0], probe.protocol[1],
+                     probe.protocol[2], static_cast<unsigned>(fwi), fwi < kLicenseFwiMin ? "reject" : "try license");
+        }
+        if (fwi < kLicenseFwiMin) {
             rf_field_off_for(kNotLicenseFieldOffMs);  // 直後の F でスマホが FeliCa に応答するように
             return -8;  // 免許証以外の Type-B (ATQB の FWI)
         }
