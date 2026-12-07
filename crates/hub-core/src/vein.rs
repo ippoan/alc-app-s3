@@ -34,7 +34,9 @@
 //! 乗務員の記録を置く ([`Command`] / [`run`])。`VEIN ENROLL` は登録の直後に置き直して照合し、
 //! 全部当たったときだけ記録全体 (READ_ENROLL の全体) を `VEIN RECORD` 行で返す
 //! (登録は 1 回ごとに当たり外れがあるため)。サーバーはその記録を保存し、ほかの端末へは
-//! `VEIN SYNC WRITE` で書き戻す。ID と乗務員の対応はホスト (画面) が持つ
+//! `VEIN SYNC WRITE` で書き戻す。ID と乗務員の対応はホスト (画面) が持つ。
+//! モジュールが照合で当たるたびに枠へ足した覚え込み (学習記録) は `VEIN SYNC READ <id> STUDY` で
+//! 記録ごと読み出せる ([`sync_read_study`]、ippoan/alc-app#817)
 //!
 //! # 指の見張り (ippoan/alc-app#436)
 //!
@@ -197,6 +199,12 @@ pub const UART_DATA_PACKET_MAX: usize = 512;
 /// 特徴量 (登録データ) として受け取る大きさの上限。実機の登録データは 0x1FDC (8156) バイト
 /// (2026-10-07) なので 8KB とする — これを超える値は応答の破損とみなす
 pub const CHARA_MAX: usize = 0x2000;
+/// 覚え込み (学習記録) ごと読む READ_ENROLL ([`read_enroll_study`]) の 5 バイト目。PC 用 DLL の
+/// `FV_ReadDevTemp(h, id, "STUDY")` → `XG_ReadDevEnrollData` と同じ (2026-12-07 実機)
+pub const READ_ENROLL_STUDY: u8 = 0x99;
+/// 覚え込みごとの読み出しで受ける大きさの上限。実機は覚えがある枠で 16252 (0x3F7C)、
+/// 無い枠で 8156 バイト (2026-12-07)。書き込み側の上限 [`CHARA_MAX`] とは別に持つ
+pub const STUDY_READ_MAX: usize = 0x4000;
 /// ホストへ送る特徴量 (0xBDBD の構造体) の大きさ = 0x448 バイト。登録データ
 /// ([`CHARA_MAX`] まで) から [`extract_chara`] で取り出す
 pub const CHARA_LEN: usize = vein_match::REC_LEN;
@@ -719,6 +727,24 @@ fn read_enroll(port: &mut dyn Port, t: &Timeouts, id: u32) -> Result<Vec<u8>, Ve
     read_data(port, t, CMD_READ_ENROLL, size)
 }
 
+/// ID `id` の登録データを**覚え込み (学習記録) ごと**読む (接続済みであること)。READ_ENROLL を
+/// len 6 (`id` u32 LE + [`READ_ENROLL_STUDY`] + `0`) で送ると、応答の大きさが `bData[1..5]` の **u32 LE**
+/// で返り (素の READ_ENROLL は 2 バイト)、続く READ_DATA 種別 0x22 で登録 + 覚えが読める
+fn read_enroll_study(port: &mut dyn Port, t: &Timeouts, id: u32) -> Result<Vec<u8>, VeinError> {
+    let mut arg = [0u8; 6];
+    arg[..4].copy_from_slice(&id.to_le_bytes());
+    arg[4] = READ_ENROLL_STUDY;
+    let p = exchange(port, t, CMD_READ_ENROLL, &arg)?;
+    if p.data[0] != XG_ERR_SUCCESS {
+        return Err(VeinError::Rc(p.data[1]));
+    }
+    let size = u32::from_le_bytes([p.data[1], p.data[2], p.data[3], p.data[4]]) as usize;
+    if !(1..=STUDY_READ_MAX).contains(&size) {
+        return Err(VeinError::ReadFail);
+    }
+    read_data(port, t, CMD_READ_ENROLL, size)
+}
+
 /// 分割読み出し (READ_DATA、種別 `kind`) で `size` バイトを読む。塊ごとに和を確かめ、合わなければ読み直す。
 /// 登録データ ([`read_enroll`]) と生画像 ([`test_image`]) が共有する
 fn read_data(port: &mut dyn Port, t: &Timeouts, kind: u8, size: usize) -> Result<Vec<u8>, VeinError> {
@@ -862,6 +888,9 @@ pub enum Command {
     SyncClear(u32),
     /// `VEIN SYNC INFO`: モジュールの登録人数と上限 (モジュールを入れ替えたかの見分けに使う)
     SyncInfo,
+    /// `VEIN SYNC READ <id> STUDY`: ID の記録を覚え込み (照合で当たるたびにモジュールが足す撮影) ごと読み、
+    /// `VEIN RECORD` 行で返す ([`read_enroll_study`])。書き換えはしない
+    SyncReadStudy(u32),
     /// `VEIN SECURITY [<0-2>]`: 照合の厳しさ (安全レベル) を読む (`None`) / 書いて読み直す (`Some`)
     Security(Option<u8>),
 }
@@ -1159,6 +1188,17 @@ pub fn test_debug(port: &mut dyn Port, t: &Timeouts) -> Result<Vec<String>, Vein
 pub fn test_read(port: &mut dyn Port, t: &Timeouts, id: u32) -> Result<Vec<String>, VeinError> {
     connect(port, t)?;
     Ok(record_lines(id, &read_enroll(port, t, id)?))
+}
+
+/// `VEIN SYNC READ <id> STUDY`: 接続して ID `id` の記録を覚え込みごと読み ([`read_enroll_study`])、
+/// [`record_lines`] の行にする。書き換えはしない
+pub fn sync_read_study(
+    port: &mut dyn Port,
+    t: &Timeouts,
+    id: u32,
+) -> Result<Vec<String>, VeinError> {
+    connect(port, t)?;
+    Ok(record_lines(id, &read_enroll_study(port, t, id)?))
 }
 
 /// [`test_debug`] の行づくり
@@ -1917,8 +1957,8 @@ pub fn sync_write(
 }
 
 /// 本番の口を 1 つ処理し、ホストへ出す行を返す (失敗は `ERR VEIN <reason>` の 1 行)。
-/// `slot` は [`sync_write`] の組み立て中のもの。**記録を出すのは `VEIN ENROLL` の成功の
-/// `VEIN RECORD` 行だけ** — 失敗の行・ログには出さない
+/// `slot` は [`sync_write`] の組み立て中のもの。**記録を出すのは成功の `VEIN RECORD` 行だけ**
+/// (`VEIN ENROLL` / `VEIN IDENTIFY KEEP …` / `VEIN SYNC READ <id> STUDY`) — 失敗の行・ログには出さない
 pub fn run(
     cmd: Command,
     slot: &mut Option<TemplateAssembler>,
@@ -1963,6 +2003,7 @@ pub fn run(
         Command::SyncWrite(w) => sync_write(slot, port, t, w).map(|line| vec![line]),
         Command::SyncClear(id) => clear(port, t, id).map(|()| vec![format!("VEIN SYNC CLEARED {id}")]),
         Command::SyncInfo => test_capacity(port, t).map(|(users, max)| vec![sync_info_line(users, max)]),
+        Command::SyncReadStudy(id) => sync_read_study(port, t, id),
         Command::Security(level) => match level {
             None => read_security(port, t),
             Some(level) => write_security(port, t, level),
@@ -3887,6 +3928,88 @@ mod tests {
         assert_eq!(test_read(&mut port, &Timeouts::DEFAULT, 10), Err(VeinError::Rc(0x07)));
         let mut port = FakePort::new(vec![connected(), size(0)]);
         assert_eq!(test_read(&mut port, &Timeouts::DEFAULT, 10), Err(VeinError::ReadFail));
+    }
+
+    /// 覚え込みごとの READ_ENROLL の応答 (大きさは `bData[1..5]` の u32 LE)
+    fn study_size(n: usize) -> Option<Vec<u8>> {
+        let mut d = vec![XG_ERR_SUCCESS];
+        d.extend_from_slice(&(n as u32).to_le_bytes());
+        Some(reply(CMD_READ_ENROLL, &d))
+    }
+
+    #[test]
+    fn sync_read_study_sends_len6_with_0x99_and_reads_a_u32_size() {
+        // 実機の覚えがある枠の大きさ 16252 (0x3F7C。CHARA_MAX を超えるので素の READ_ENROLL の経路では読めない)
+        let rec: Vec<u8> = (0..16252u32).map(|i| (i * 7) as u8).collect();
+        let mut script = vec![connected(), study_size(rec.len())];
+        script.extend(rec.chunks(UART_DATA_PACKET_MAX).map(|c| Some(chunk(c))));
+        let mut port = FakePort::new(script);
+        let lines = sync_read_study(&mut port, &Timeouts::DEFAULT, 42).unwrap();
+        assert_eq!(lines, record_lines(42, &rec));
+        assert_eq!(lines.last().unwrap(), "VEIN RECORD 42 END 16252");
+        // READ_ENROLL は len 6: ID (u32 LE) + 0x99 + 0
+        assert_eq!(
+            &port.sent[1][3..12],
+            &[CMD_READ_ENROLL, 0, 6, 42, 0, 0, 0, READ_ENROLL_STUDY, 0]
+        );
+        // 続く READ_DATA は種別 0x22 で最後まで (32 塊、最後は 16252 - 31 * 512 = 380 バイト)
+        assert_eq!(port.sent.len(), 2 + 32);
+        assert_eq!(
+            port.sent[33],
+            read_data_request(CMD_READ_DATA, CMD_READ_ENROLL, 31 * 512, 380).to_vec()
+        );
+    }
+
+    #[test]
+    fn sync_read_study_fails_on_errors_and_sizes_out_of_range() {
+        let run = |script: Vec<Option<Vec<u8>>>| {
+            sync_read_study(&mut FakePort::new(script), &Timeouts::DEFAULT, 42)
+        };
+        assert_eq!(run(vec![None]), Err(VeinError::NoModule));
+        assert_eq!(
+            run(vec![
+                connected(),
+                Some(reply(CMD_READ_ENROLL, &[XG_ERR_FAIL, 0x07]))
+            ]),
+            Err(VeinError::Rc(0x07))
+        );
+        assert_eq!(
+            run(vec![connected(), study_size(0)]),
+            Err(VeinError::ReadFail)
+        );
+        // 上限 (0x4000) を超えたら読まずに失敗。CHARA_MAX (書き込み側の上限) より大きい値は通る
+        let mut port = FakePort::new(vec![connected(), study_size(STUDY_READ_MAX + 1)]);
+        assert_eq!(
+            sync_read_study(&mut port, &Timeouts::DEFAULT, 42),
+            Err(VeinError::ReadFail)
+        );
+        assert_eq!(port.sent.len(), 2);
+        // bData[3] (u32 の 3 バイト目) が立っていれば 2 バイト読みでは小さく見える値でも上限超え
+        let mut d = vec![XG_ERR_SUCCESS];
+        d.extend_from_slice(&0x0001_0010u32.to_le_bytes());
+        assert_eq!(
+            run(vec![connected(), Some(reply(CMD_READ_ENROLL, &d))]),
+            Err(VeinError::ReadFail)
+        );
+    }
+
+    #[test]
+    fn run_sync_read_study_returns_record_lines_or_err() {
+        let rec = sample_chara(4);
+        assert_eq!(
+            run_t(
+                Command::SyncReadStudy(15),
+                vec![connected(), study_size(4), Some(chunk(&rec))]
+            ),
+            vec![
+                "VEIN RECORD 15 0 DEEDDEED".to_string(),
+                "VEIN RECORD 15 END 4".to_string()
+            ]
+        );
+        assert_eq!(
+            run_t(Command::SyncReadStudy(15), vec![None]),
+            vec!["ERR VEIN NO_MODULE"]
+        );
     }
 
     #[test]
