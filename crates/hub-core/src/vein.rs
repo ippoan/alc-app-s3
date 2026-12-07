@@ -205,6 +205,9 @@ pub const READ_ENROLL_STUDY: u8 = 0x99;
 /// 覚え込みごとの読み出しで受ける大きさの上限。実機は覚えがある枠で 16252 (0x3F7C)、
 /// 無い枠で 8156 バイト (2026-12-07)。書き込み側の上限 [`CHARA_MAX`] とは別に持つ
 pub const STUDY_READ_MAX: usize = 0x4000;
+/// 覚え込みごと書き戻す (`VEIN SYNC WRITE <id> STUDY …`) ときの下限。登録 0x1FA8 + 覚え 0x1FA8 の
+/// 2 つぶん (実機の覚えがある枠は 16252 バイト)。上限は [`STUDY_READ_MAX`]
+pub const STUDY_WRITE_MIN: usize = 0x1FA8 * 2;
 /// ホストへ送る特徴量 (0xBDBD の構造体) の大きさ = 0x448 バイト。登録データ
 /// ([`CHARA_MAX`] まで) から [`extract_chara`] で取り出す
 pub const CHARA_LEN: usize = vein_match::REC_LEN;
@@ -356,8 +359,10 @@ pub enum VeinError {
     Unsupported,
     /// `VEIN SYNC WRITE`: offset が続いていない・組み立て中のものが無い・ID が違う
     WriteSeq,
-    /// `VEIN SYNC WRITE`: 合計が [`CHARA_MAX`] を超える
+    /// `VEIN SYNC WRITE`: 合計が [`CHARA_MAX`] (STUDY は [`STUDY_READ_MAX`]) を超える
     WriteTooBig,
+    /// `VEIN SYNC WRITE <id> STUDY END`: 合計が [`STUDY_WRITE_MIN`] に足りない
+    WriteTooSmall,
     /// `VEIN SYNC WRITE`: 先頭が [`TEMPLATE_MAGIC`] でない
     WriteHeader,
     /// モジュールが返したその他のエラーコード
@@ -375,6 +380,7 @@ impl VeinError {
             Self::Unsupported => "UNSUPPORTED".into(),
             Self::WriteSeq => "WRITE_SEQ".into(),
             Self::WriteTooBig => "WRITE_TOO_BIG".into(),
+            Self::WriteTooSmall => "WRITE_TOO_SMALL".into(),
             Self::WriteHeader => "WRITE_HEADER".into(),
             Self::Rc(c) => format!("RC={c:02X}"),
         }
@@ -899,33 +905,45 @@ pub enum Command {
 /// **データ (生体情報) を持つので、`Debug` は大きさだけを出す** (ログに hex を残さない)
 #[derive(Clone, PartialEq, Eq)]
 pub enum WriteCommand {
-    /// `VEIN SYNC WRITE <id> <offset> <hex>`: 組み立て中のデータへ続ける (offset 0 は最初から)
-    Chunk { id: u32, offset: usize, data: Vec<u8> },
-    /// `VEIN SYNC WRITE <id> END`: 組み上がったものを ID へ書く
-    End(u32),
+    /// `VEIN SYNC WRITE <id> [STUDY] <offset> <hex>`: 組み立て中のデータへ続ける (offset 0 は最初から)。
+    /// `study` は覚え込みごとの記録 (上限・下限が [`TemplateAssembler::new`] で変わる)
+    Chunk { id: u32, offset: usize, data: Vec<u8>, study: bool },
+    /// `VEIN SYNC WRITE <id> [STUDY] END`: 組み上がったものを ID へ書く。`study` は組み立てたときと同じこと
+    End { id: u32, study: bool },
 }
 
 impl core::fmt::Debug for WriteCommand {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::Chunk { id, offset, data } => {
-                write!(f, "Chunk(id={id}, offset={offset}, len={})", data.len())
+            Self::Chunk { id, offset, data, study } => {
+                let study = if *study { ", STUDY" } else { "" };
+                write!(f, "Chunk(id={id}, offset={offset}, len={}{study})", data.len())
             }
-            Self::End(id) => write!(f, "End(id={id})"),
+            Self::End { id, study } => write!(f, "End(id={id}{})", if *study { ", STUDY" } else { "" }),
         }
     }
 }
 
-/// 外から受けた登録データの組み立て中のもの (ID ごとに 1 つ)。offset の連続と上限を見る
+/// 外から受けた登録データの組み立て中のもの (ID ごとに 1 つ)。offset の連続と上限を見る。
+/// 上限・下限は素の記録で `1..=`[`CHARA_MAX`]、覚え込みごと (STUDY) で
+/// [`STUDY_WRITE_MIN`]`..=`[`STUDY_READ_MAX`] (下限は END で見る)
 #[derive(Debug, Default)]
 pub struct TemplateAssembler {
     id: u32,
     buf: Vec<u8>,
+    min: usize,
+    max: usize,
 }
 
 impl TemplateAssembler {
-    fn new(id: u32) -> Self {
-        Self { id, buf: Vec::new() }
+    fn new(id: u32, study: bool) -> Self {
+        let (min, max) = if study { (STUDY_WRITE_MIN, STUDY_READ_MAX) } else { (1, CHARA_MAX) };
+        Self { id, buf: Vec::new(), min, max }
+    }
+
+    /// 覚え込みごとの記録か (END の `STUDY` の有無と突き合わせる)
+    fn study(&self) -> bool {
+        self.max == STUDY_READ_MAX
     }
 
     /// 続きを足す。`offset` は今までの長さと一致していること。戻り値は次の offset
@@ -933,7 +951,7 @@ impl TemplateAssembler {
         if offset != self.buf.len() {
             return Err(VeinError::WriteSeq);
         }
-        if self.buf.len() + bytes.len() > CHARA_MAX {
+        if self.buf.len() + bytes.len() > self.max {
             return Err(VeinError::WriteTooBig);
         }
         self.buf.extend_from_slice(bytes);
@@ -1290,7 +1308,7 @@ pub fn test_sysinfo_line(data: &[u8]) -> String {
 }
 
 /// ID `id` の登録データを書く (接続済みであること。WRITE_ENROLL → WRITE_DATA、§2.2.27 / §2.2.25)。
-/// `data` は 1 バイト以上 [`CHARA_MAX`] 以下。塊ごとに和を付けて送り、応答が成功でなければ
+/// `data` は 1 バイト以上 (大きさは問わない。覚え込みごとの記録 ([`STUDY_READ_MAX`] まで) もそのまま書ける)。塊ごとに和を付けて送り、応答が成功でなければ
 /// 3 回まで送り直す。**フラッシュに書く**
 fn write_enroll(port: &mut dyn Port, t: &Timeouts, id: u32, data: &[u8]) -> Result<(), VeinError> {
     let mut d = [0u8; 8];
@@ -1927,7 +1945,9 @@ pub fn identify_line(hit: Option<u32>, score: Option<MatchScore>) -> String {
 /// 同期の書き込み: 外から受けた登録データを足す / 書く。`slot` は組み立て中のもの (スレッドが持つ)。
 /// offset 0 は組み立てを最初からやり直す。失敗したら組み立て中のものは捨てる。
 /// 戻り値は応答の 1 行: 塊なら `VEIN SYNC WRITE <id> <次の offset>`、END なら
-/// `VEIN SYNC WRITTEN <id> <バイト数>`。**data を行にもログにも出さない**
+/// `VEIN SYNC WRITTEN <id> <バイト数>` (`STUDY` の有無で行は変わらない)。
+/// `STUDY` の塊は覚え込みごとの記録として組み立て、上限・下限だけが変わる ([`TemplateAssembler`])。
+/// 途中で `STUDY` の有無が変わったら WRITE_SEQ。**data を行にもログにも出さない**
 pub fn sync_write(
     slot: &mut Option<TemplateAssembler>,
     port: &mut dyn Port,
@@ -1935,19 +1955,22 @@ pub fn sync_write(
     cmd: WriteCommand,
 ) -> Result<String, VeinError> {
     match cmd {
-        WriteCommand::Chunk { id, offset, data } => {
+        WriteCommand::Chunk { id, offset, data, study } => {
             let mut asm = match slot.take() {
-                Some(a) if offset != 0 && a.id == id => a,
-                _ => TemplateAssembler::new(id),
+                Some(a) if offset != 0 && a.id == id && a.study() == study => a,
+                _ => TemplateAssembler::new(id, study),
             };
             let next = asm.push(offset, &data)?;
             *slot = Some(asm);
             Ok(format!("VEIN SYNC WRITE {id} {next}"))
         }
-        WriteCommand::End(id) => {
-            let asm = slot.take().filter(|a| a.id == id).ok_or(VeinError::WriteSeq)?;
+        WriteCommand::End { id, study } => {
+            let asm = slot.take().filter(|a| a.id == id && a.study() == study).ok_or(VeinError::WriteSeq)?;
             if !asm.buf.starts_with(&TEMPLATE_MAGIC) {
                 return Err(VeinError::WriteHeader);
+            }
+            if asm.buf.len() < asm.min {
+                return Err(VeinError::WriteTooSmall);
             }
             connect(port, t)?;
             write_enroll(port, t, id, &asm.buf)?;
@@ -3360,7 +3383,15 @@ mod tests {
     }
 
     fn chunk_cmd(id: u32, offset: usize, data: &[u8]) -> WriteCommand {
-        WriteCommand::Chunk { id, offset, data: data.to_vec() }
+        WriteCommand::Chunk { id, offset, data: data.to_vec(), study: false }
+    }
+
+    fn end_cmd(id: u32) -> WriteCommand {
+        WriteCommand::End { id, study: false }
+    }
+
+    fn study_end(id: u32) -> WriteCommand {
+        WriteCommand::End { id, study: true }
     }
 
     fn write_t(slot: &mut Option<TemplateAssembler>, port: &mut dyn Port, cmd: WriteCommand) -> Result<String, VeinError> {
@@ -3383,7 +3414,7 @@ mod tests {
         // 塊の間はモジュールに触らない
         assert!(port.sent.is_empty());
         assert_eq!(
-            write_t(&mut slot, &mut port, WriteCommand::End(5)).as_deref(),
+            write_t(&mut slot, &mut port, end_cmd(5)).as_deref(),
             Ok("VEIN SYNC WRITTEN 5 300")
         );
         assert!(slot.is_none());
@@ -3409,11 +3440,11 @@ mod tests {
         write_t(&mut slot, &mut port, chunk_cmd(5, 0, &magic)).unwrap();
         assert_eq!(write_t(&mut slot, &mut port, chunk_cmd(5, 2, &magic)), Err(VeinError::WriteSeq));
         assert_eq!(write_t(&mut slot, &mut port, chunk_cmd(5, 4, &magic)), Err(VeinError::WriteSeq));
-        assert_eq!(write_t(&mut slot, &mut port, WriteCommand::End(5)), Err(VeinError::WriteSeq));
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)), Err(VeinError::WriteSeq));
         write_t(&mut slot, &mut port, chunk_cmd(5, 0, &magic)).unwrap();
         assert_eq!(write_t(&mut slot, &mut port, chunk_cmd(6, 4, &magic)), Err(VeinError::WriteSeq));
         write_t(&mut slot, &mut port, chunk_cmd(5, 0, &magic)).unwrap();
-        assert_eq!(write_t(&mut slot, &mut port, WriteCommand::End(6)), Err(VeinError::WriteSeq));
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(6)), Err(VeinError::WriteSeq));
         // offset 0 は組み立てを最初からやり直す (別の ID でも)
         write_t(&mut slot, &mut port, chunk_cmd(5, 0, &magic)).unwrap();
         assert_eq!(
@@ -3447,9 +3478,9 @@ mod tests {
         assert!(slot.is_none());
         // 先頭が DE ED DE ED でなければ書かない (モジュールに触らない) / 短すぎても同じ
         write_t(&mut slot, &mut port, chunk_cmd(5, 0, &[0xDE, 0xED, 0xDE, 0xEE])).unwrap();
-        assert_eq!(write_t(&mut slot, &mut port, WriteCommand::End(5)), Err(VeinError::WriteHeader));
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)), Err(VeinError::WriteHeader));
         write_t(&mut slot, &mut port, chunk_cmd(5, 0, &[0xDE, 0xED])).unwrap();
-        assert_eq!(write_t(&mut slot, &mut port, WriteCommand::End(5)), Err(VeinError::WriteHeader));
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)), Err(VeinError::WriteHeader));
         assert!(port.sent.is_empty());
     }
 
@@ -3459,19 +3490,136 @@ mod tests {
         let mut slot = None;
         let mut port = FakePort::new(vec![None]);
         write_t(&mut slot, &mut port, chunk_cmd(5, 0, &magic)).unwrap();
-        assert_eq!(write_t(&mut slot, &mut port, WriteCommand::End(5)), Err(VeinError::NoModule));
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)), Err(VeinError::NoModule));
         assert!(slot.is_none());
         let mut port = FakePort::new(vec![connected(), Some(reply(CMD_WRITE_ENROLL, &[XG_ERR_FAIL, 0x04]))]);
         write_t(&mut slot, &mut port, chunk_cmd(5, 0, &magic)).unwrap();
-        assert_eq!(write_t(&mut slot, &mut port, WriteCommand::End(5)), Err(VeinError::Rc(0x04)));
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)), Err(VeinError::Rc(0x04)));
     }
 
     #[test]
     fn write_command_debug_hides_the_data() {
         let c = chunk_cmd(5, 192, &[0xDE, 0xED, 0xCA, 0xFE]);
-        let text = format!("{c:?} {:?}", WriteCommand::End(5));
+        let text = format!("{c:?} {:?}", end_cmd(5));
         assert_eq!(text, "Chunk(id=5, offset=192, len=4) End(id=5)");
+        let c = study_cmd(5, 192, &[0xDE, 0xED, 0xCA, 0xFE]);
+        let text = format!("{c:?} {:?}", study_end(5));
+        assert_eq!(text, "Chunk(id=5, offset=192, len=4, STUDY) End(id=5, STUDY)");
         assert_eq!(WRITE_LINE_MAX * 2, 384);
+    }
+
+    fn study_cmd(id: u32, offset: usize, data: &[u8]) -> WriteCommand {
+        WriteCommand::Chunk { id, offset, data: data.to_vec(), study: true }
+    }
+
+    /// `data` を WRITE_LINE_MAX ずつ STUDY の塊で足す。戻り値は最後の応答
+    fn push_study(slot: &mut Option<TemplateAssembler>, id: u32, data: &[u8]) -> Result<String, VeinError> {
+        let mut last = String::new();
+        for (i, part) in data.chunks(WRITE_LINE_MAX).enumerate() {
+            last = write_t(slot, &mut FakePort::new(vec![]), study_cmd(id, i * WRITE_LINE_MAX, part))?;
+        }
+        Ok(last)
+    }
+
+    #[test]
+    fn sync_write_study_limits_are_study_read_max_and_study_write_min() {
+        assert_eq!(STUDY_WRITE_MIN, 16208);
+        // STUDY は CHARA_MAX を超えて STUDY_READ_MAX ちょうどまで受け、1 バイトでも超えたら WRITE_TOO_BIG
+        let mut slot = None;
+        assert_eq!(
+            push_study(&mut slot, 5, &sample_chara(STUDY_READ_MAX)).as_deref(),
+            Ok(format!("VEIN SYNC WRITE 5 {STUDY_READ_MAX}").as_str())
+        );
+        assert_eq!(
+            write_t(&mut slot, &mut FakePort::new(vec![]), study_cmd(5, STUDY_READ_MAX, &[0])),
+            Err(VeinError::WriteTooBig)
+        );
+        assert!(slot.is_none());
+        // STUDY 無しは今までどおり CHARA_MAX を超えたら WRITE_TOO_BIG
+        let mut slot = assembled(5, &sample_chara(CHARA_MAX));
+        assert_eq!(
+            write_t(&mut slot, &mut FakePort::new(vec![]), chunk_cmd(5, CHARA_MAX, &[0])),
+            Err(VeinError::WriteTooBig)
+        );
+        // 下限に 1 バイト足りなければ END STUDY で WRITE_TOO_SMALL (モジュールに触らない)
+        let mut slot = None;
+        push_study(&mut slot, 5, &sample_chara(STUDY_WRITE_MIN - 1)).unwrap();
+        let mut port = FakePort::new(vec![]);
+        assert_eq!(
+            write_t(&mut slot, &mut port, study_end(5)),
+            Err(VeinError::WriteTooSmall)
+        );
+        assert!(slot.is_none());
+        assert!(port.sent.is_empty());
+        // 先頭が DE ED DE ED でなければ WRITE_HEADER (大きさより先に見る)
+        let mut bad = sample_chara(STUDY_WRITE_MIN);
+        bad[3] = 0xEE;
+        push_study(&mut slot, 5, &bad).unwrap();
+        assert_eq!(
+            write_t(&mut slot, &mut port, study_end(5)),
+            Err(VeinError::WriteHeader)
+        );
+        assert!(port.sent.is_empty());
+        assert_eq!(err_line(VeinError::WriteTooSmall), "ERR VEIN WRITE_TOO_SMALL");
+    }
+
+    #[test]
+    fn sync_write_study_end_writes_the_whole_record() {
+        // 実機の覚えがある枠の大きさ 16252 (0x3F7C) を WRITE_ENROLL でそのまま書く (512 ずつ 32 塊)
+        let data = sample_chara(16252);
+        let mut slot = None;
+        push_study(&mut slot, 42, &data).unwrap();
+        let mut script = vec![connected(), write_ready()];
+        script.extend((0..32).map(|_| ack_write(true)));
+        let mut port = FakePort::new(script);
+        assert_eq!(
+            write_t(&mut slot, &mut port, study_end(42)).as_deref(),
+            Ok("VEIN SYNC WRITTEN 42 16252")
+        );
+        assert!(slot.is_none());
+        assert_eq!(port.sent.len(), 34);
+        assert_eq!(port.sent[1], command(CMD_WRITE_ENROLL, &[42, 0, 0, 0, 0x7C, 0x3F, 0, 0]).to_vec());
+        let mut want = read_data_request(CMD_WRITE_DATA, CMD_WRITE_ENROLL, 31 * 512, 16252 - 31 * 512).to_vec();
+        want.extend_from_slice(&data[31 * 512..]);
+        want.extend_from_slice(&checksum(&data[31 * 512..]).to_le_bytes());
+        assert_eq!(port.sent[33], want);
+        // ちょうど下限でも書く
+        let mut slot = None;
+        push_study(&mut slot, 42, &sample_chara(STUDY_WRITE_MIN)).unwrap();
+        let mut script = vec![connected(), write_ready()];
+        script.extend((0..32).map(|_| ack_write(true)));
+        let mut port = FakePort::new(script);
+        assert_eq!(
+            write_t(&mut slot, &mut port, study_end(42)).as_deref(),
+            Ok(format!("VEIN SYNC WRITTEN 42 {STUDY_WRITE_MIN}").as_str())
+        );
+    }
+
+    #[test]
+    fn sync_write_study_and_plain_do_not_mix() {
+        let magic = TEMPLATE_MAGIC;
+        let mut port = FakePort::new(vec![]);
+        // STUDY で始めて STUDY 無しで続ける / その逆は WRITE_SEQ (組み立て中を捨てる)
+        let mut slot = None;
+        write_t(&mut slot, &mut port, study_cmd(5, 0, &magic)).unwrap();
+        assert_eq!(write_t(&mut slot, &mut port, chunk_cmd(5, 4, &magic)), Err(VeinError::WriteSeq));
+        assert!(slot.is_none());
+        write_t(&mut slot, &mut port, chunk_cmd(5, 0, &magic)).unwrap();
+        assert_eq!(write_t(&mut slot, &mut port, study_cmd(5, 4, &magic)), Err(VeinError::WriteSeq));
+        // STUDY の offset の飛びも WRITE_SEQ
+        write_t(&mut slot, &mut port, study_cmd(5, 0, &magic)).unwrap();
+        assert_eq!(write_t(&mut slot, &mut port, study_cmd(5, 8, &magic)), Err(VeinError::WriteSeq));
+        // 続けるのは STUDY のまま
+        write_t(&mut slot, &mut port, study_cmd(5, 0, &magic)).unwrap();
+        assert_eq!(write_t(&mut slot, &mut port, study_cmd(5, 4, &magic)).as_deref(), Ok("VEIN SYNC WRITE 5 8"));
+        // END の STUDY の有無が組み立てと違えば WRITE_SEQ
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)), Err(VeinError::WriteSeq));
+        write_t(&mut slot, &mut port, chunk_cmd(5, 0, &magic)).unwrap();
+        assert_eq!(write_t(&mut slot, &mut port, study_end(5)), Err(VeinError::WriteSeq));
+        // STUDY の組み立て中に STUDY 無しの offset 0 は最初からやり直す
+        write_t(&mut slot, &mut port, study_cmd(5, 0, &magic)).unwrap();
+        assert_eq!(write_t(&mut slot, &mut port, chunk_cmd(5, 0, &[1, 2])).as_deref(), Ok("VEIN SYNC WRITE 5 2"));
+        assert!(port.sent.is_empty());
     }
 
     #[test]
@@ -4485,7 +4633,7 @@ mod tests {
         let mut slot = assembled(5, &data);
         // 1 塊目の応答が失敗 → 送り直して通る、2 塊目は 1 回で通る
         let mut port = FakePort::new(vec![connected(), write_ready(), ack_write(false), ack_write(true), ack_write(true)]);
-        assert_eq!(write_t(&mut slot, &mut port, WriteCommand::End(5)).as_deref(), Ok("VEIN SYNC WRITTEN 5 600"));
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)).as_deref(), Ok("VEIN SYNC WRITTEN 5 600"));
         // 接続 → WRITE_ENROLL (ID 5、大きさ 600 = 0x258) → WRITE_DATA ×3
         assert_eq!(port.sent.len(), 5);
         assert_eq!(port.sent[1], command(CMD_WRITE_ENROLL, &[5, 0, 0, 0, 0x58, 0x02, 0, 0]).to_vec());
@@ -4506,12 +4654,12 @@ mod tests {
         let mut slot = assembled(5, &TEMPLATE_MAGIC);
         let other = Some(reply(CMD_READ_DATA, &[XG_ERR_SUCCESS]));
         let mut port = FakePort::new(vec![connected(), write_ready(), None, other, ack_write(false)]);
-        assert_eq!(write_t(&mut slot, &mut port, WriteCommand::End(5)), Err(VeinError::ReadFail));
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)), Err(VeinError::ReadFail));
         assert_eq!(port.sent.len(), 5);
         // 送信に失敗しても 3 回まで繰り返す (WRITE_DATA は 3 回目以降の送信)
         let mut slot = assembled(5, &TEMPLATE_MAGIC);
         let mut port = FailAt(FakePort::new(vec![connected(), write_ready()]), 3);
-        assert_eq!(write_t(&mut slot, &mut port, WriteCommand::End(5)), Err(VeinError::ReadFail));
+        assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)), Err(VeinError::ReadFail));
         assert_eq!(port.0.sent.len(), 5);
     }
 
