@@ -206,7 +206,8 @@ pub fn start(
             // 非対応と分かったら見張りをやめる (`VEIN FINGER?` と読み取りは受け続ける)
             let mut watching = true;
             let mut was_failing = false;
-            // `VEIN SYNC WRITE` で組み立て中の登録データ (ヒープ。最大 8KB)
+            // `VEIN SYNC WRITE` で組み立て中の登録データ (ヒープ。最大 8KB、`STUDY` 付きは 16KB。
+            // 1KB を超える確保は SPIRAM_USE_MALLOC で PSRAM 側へ行く)
             let mut assembling: Option<proto::TemplateAssembler> = None;
             // `VEIN TEST RAWQ` でためたバイト列。次の `VEIN TEST RAW` がまとめて流す
             let mut raw_queue = proto::RawQueue::default();

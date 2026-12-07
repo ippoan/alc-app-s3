@@ -367,7 +367,7 @@ fn parse_vein_test<'a>(mut it: impl Iterator<Item = &'a str>) -> Result<HostComm
 /// (`WRITE` の hex を行に残さないため)
 fn parse_vein_sync<'a>(mut it: impl Iterator<Item = &'a str>) -> Result<crate::vein::Command, String> {
     use crate::vein::{parse_module_id, Command, WriteCommand, WRITE_LINE_MAX};
-    const BAD_SYNC: &str = "ERR VEIN: SYNC は WRITE <id> <offset> <hex> / WRITE <id> END / CLEAR <id> / INFO / READ <id> STUDY です (ID は 10〜100、hex は 192 バイトまで)";
+    const BAD_SYNC: &str = "ERR VEIN: SYNC は WRITE <id> [STUDY] <offset> <hex> / WRITE <id> [STUDY] END / CLEAR <id> / INFO / READ <id> STUDY です (ID は 10〜100、hex は 192 バイトまで)";
     let verb = it.next().map(|s| s.to_ascii_uppercase());
     let args: Vec<&str> = it.collect();
     let parsed = match (verb.as_deref(), args.as_slice()) {
@@ -376,14 +376,24 @@ fn parse_vein_sync<'a>(mut it: impl Iterator<Item = &'a str>) -> Result<crate::v
         (Some("READ"), [id, study]) if study.eq_ignore_ascii_case("STUDY") => {
             parse_module_id(id).map(Command::SyncReadStudy)
         }
-        (Some("WRITE"), [id, end]) if end.eq_ignore_ascii_case("END") => {
-            parse_module_id(id).map(|id| Command::SyncWrite(WriteCommand::End(id)))
-        }
-        (Some("WRITE"), [id, offset, hex]) => {
-            let offset = offset.bytes().all(|b| b.is_ascii_digit()).then(|| offset.parse::<usize>().ok());
-            match (parse_module_id(id), offset.flatten(), decode_hex(hex)) {
-                (Some(id), Some(offset), Some(data)) if data.len() <= WRITE_LINE_MAX => {
-                    Some(Command::SyncWrite(WriteCommand::Chunk { id, offset, data }))
+        (Some("WRITE"), [id, rest @ ..]) => {
+            // `<id>` の直後の `STUDY` は覚え込みごとの記録 (上限・下限だけが変わる)
+            let (study, rest) = match rest {
+                [s, rest @ ..] if s.eq_ignore_ascii_case("STUDY") => (true, rest),
+                _ => (false, rest),
+            };
+            match rest {
+                [end] if end.eq_ignore_ascii_case("END") => {
+                    parse_module_id(id).map(|id| Command::SyncWrite(WriteCommand::End { id, study }))
+                }
+                [offset, hex] => {
+                    let offset = offset.bytes().all(|b| b.is_ascii_digit()).then(|| offset.parse::<usize>().ok());
+                    match (parse_module_id(id), offset.flatten(), decode_hex(hex)) {
+                        (Some(id), Some(offset), Some(data)) if data.len() <= WRITE_LINE_MAX => {
+                            Some(Command::SyncWrite(WriteCommand::Chunk { id, offset, data, study }))
+                        }
+                        _ => None,
+                    }
                 }
                 _ => None,
             }
@@ -1862,12 +1872,26 @@ mod tests {
             parse_line("vein sync read 100 study", T),
             ok(Command::SyncReadStudy(100))
         );
-        assert_eq!(parse_line("VEIN SYNC WRITE 13 END", T), ok(Command::SyncWrite(WriteCommand::End(13))));
-        assert_eq!(parse_line("vein sync write 100 end", T), ok(Command::SyncWrite(WriteCommand::End(100))));
+        assert_eq!(parse_line("VEIN SYNC WRITE 13 END", T), ok(Command::SyncWrite(WriteCommand::End { id: 13, study: false })));
+        assert_eq!(parse_line("vein sync write 100 end", T), ok(Command::SyncWrite(WriteCommand::End { id: 100, study: false })));
         assert_eq!(
             parse_line("VEIN SYNC WRITE 13 192 DEeD00ff", T),
-            ok(Command::SyncWrite(WriteCommand::Chunk { id: 13, offset: 192, data: vec![0xDE, 0xED, 0x00, 0xFF] }))
+            ok(Command::SyncWrite(WriteCommand::Chunk { id: 13, offset: 192, data: vec![0xDE, 0xED, 0x00, 0xFF], study: false }))
         );
+        // 覚え込みごとの記録: `<id>` の直後に STUDY (大小どちらも)
+        assert_eq!(parse_line("VEIN SYNC WRITE 13 STUDY END", T), ok(Command::SyncWrite(WriteCommand::End { id: 13, study: true })));
+        assert_eq!(parse_line("vein sync write 100 study end", T), ok(Command::SyncWrite(WriteCommand::End { id: 100, study: true })));
+        assert_eq!(
+            parse_line("VEIN SYNC WRITE 13 STUDY 16192 DEeD00ff", T),
+            ok(Command::SyncWrite(WriteCommand::Chunk { id: 13, offset: 16192, data: vec![0xDE, 0xED, 0x00, 0xFF], study: true }))
+        );
+        // STUDY 付きの上限の行も console の MAX_LINE (512) に収まる
+        let line = format!("VEIN SYNC WRITE 100 STUDY {} {}", 999_999, "ab".repeat(WRITE_LINE_MAX));
+        assert!(line.len() < 512);
+        assert!(matches!(
+            parse_line(&line, T),
+            Ok(Some(HostCommand::Vein(Command::SyncWrite(WriteCommand::Chunk { id: 100, offset: 999_999, study: true, .. }))))
+        ));
         // 1 行の上限ちょうど (192 バイト = 384 文字) は通り、1 バイト超えると断る。
         // 上限の行 (前置き + 384 文字) は console の MAX_LINE (512) に収まる
         let line = format!("VEIN SYNC WRITE 100 {} {}", 999_999, "ab".repeat(WRITE_LINE_MAX));
@@ -1894,7 +1918,7 @@ mod tests {
         assert_eq!(parse_line("vein identify keep late", T), ok(Command::IdentifyKeepLate));
         assert!(parse_line("VEIN IDENTIFY KEEP LATE 1", T).is_err());
         assert_eq!(parse_line("VEIN IDENTIFY KEEP 1", T), Err("ERR VEIN: IDENTIFY は引数なしか KEEP [ALL|LATE] です".into()));
-        const BAD_SYNC: &str = "ERR VEIN: SYNC は WRITE <id> <offset> <hex> / WRITE <id> END / CLEAR <id> / INFO / READ <id> STUDY です (ID は 10〜100、hex は 192 バイトまで)";
+        const BAD_SYNC: &str = "ERR VEIN: SYNC は WRITE <id> [STUDY] <offset> <hex> / WRITE <id> [STUDY] END / CLEAR <id> / INFO / READ <id> STUDY です (ID は 10〜100、hex は 192 バイトまで)";
         for bad in [
             "VEIN SYNC",
             "VEIN SYNC FOO 10",
@@ -1919,6 +1943,14 @@ mod tests {
             "VEIN SYNC WRITE 13 +1 ab",
             "VEIN SYNC WRITE 13 99999999999999999999999999 ab",
             "VEIN SYNC WRITE 13 0 abc",
+            "VEIN SYNC WRITE 13 STUDY",
+            "VEIN SYNC WRITE 9 STUDY END",
+            "VEIN SYNC WRITE 13 STUDY 0",
+            "VEIN SYNC WRITE 13 STUDY STUDY END",
+            "VEIN SYNC WRITE 13 STUDY 0 ab cd",
+            "VEIN SYNC WRITE 13 STUDY x ab",
+            "VEIN SYNC WRITE 13 END STUDY",
+            "VEIN SYNC WRITE 13 0 STUDY ab",
             "VEIN SYNC WRITE 13 0 zz",
             "VEIN SYNC WRITE 13 0 +f",
         ] {
