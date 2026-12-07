@@ -367,12 +367,15 @@ fn parse_vein_test<'a>(mut it: impl Iterator<Item = &'a str>) -> Result<HostComm
 /// (`WRITE` の hex を行に残さないため)
 fn parse_vein_sync<'a>(mut it: impl Iterator<Item = &'a str>) -> Result<crate::vein::Command, String> {
     use crate::vein::{parse_module_id, Command, WriteCommand, WRITE_LINE_MAX};
-    const BAD_SYNC: &str = "ERR VEIN: SYNC は WRITE <id> <offset> <hex> / WRITE <id> END / CLEAR <id> / INFO です (ID は 10〜100、hex は 192 バイトまで)";
+    const BAD_SYNC: &str = "ERR VEIN: SYNC は WRITE <id> <offset> <hex> / WRITE <id> END / CLEAR <id> / INFO / READ <id> STUDY です (ID は 10〜100、hex は 192 バイトまで)";
     let verb = it.next().map(|s| s.to_ascii_uppercase());
     let args: Vec<&str> = it.collect();
     let parsed = match (verb.as_deref(), args.as_slice()) {
         (Some("CLEAR"), [id]) => parse_module_id(id).map(Command::SyncClear),
         (Some("INFO"), []) => Some(Command::SyncInfo),
+        (Some("READ"), [id, study]) if study.eq_ignore_ascii_case("STUDY") => {
+            parse_module_id(id).map(Command::SyncReadStudy)
+        }
         (Some("WRITE"), [id, end]) if end.eq_ignore_ascii_case("END") => {
             parse_module_id(id).map(|id| Command::SyncWrite(WriteCommand::End(id)))
         }
@@ -1851,6 +1854,14 @@ mod tests {
         }
         assert_eq!(parse_line("vein identify", T), ok(Command::Identify));
         assert_eq!(parse_line("VEIN SYNC CLEAR 55", T), ok(Command::SyncClear(55)));
+        assert_eq!(
+            parse_line("VEIN SYNC READ 42 STUDY", T),
+            ok(Command::SyncReadStudy(42))
+        );
+        assert_eq!(
+            parse_line("vein sync read 100 study", T),
+            ok(Command::SyncReadStudy(100))
+        );
         assert_eq!(parse_line("VEIN SYNC WRITE 13 END", T), ok(Command::SyncWrite(WriteCommand::End(13))));
         assert_eq!(parse_line("vein sync write 100 end", T), ok(Command::SyncWrite(WriteCommand::End(100))));
         assert_eq!(
@@ -1883,7 +1894,7 @@ mod tests {
         assert_eq!(parse_line("vein identify keep late", T), ok(Command::IdentifyKeepLate));
         assert!(parse_line("VEIN IDENTIFY KEEP LATE 1", T).is_err());
         assert_eq!(parse_line("VEIN IDENTIFY KEEP 1", T), Err("ERR VEIN: IDENTIFY は引数なしか KEEP [ALL|LATE] です".into()));
-        const BAD_SYNC: &str = "ERR VEIN: SYNC は WRITE <id> <offset> <hex> / WRITE <id> END / CLEAR <id> / INFO です (ID は 10〜100、hex は 192 バイトまで)";
+        const BAD_SYNC: &str = "ERR VEIN: SYNC は WRITE <id> <offset> <hex> / WRITE <id> END / CLEAR <id> / INFO / READ <id> STUDY です (ID は 10〜100、hex は 192 バイトまで)";
         for bad in [
             "VEIN SYNC",
             "VEIN SYNC FOO 10",
@@ -1892,6 +1903,12 @@ mod tests {
             "VEIN SYNC CLEAR 9",
             "VEIN SYNC CLEAR 101",
             "VEIN SYNC CLEAR 10 11",
+            "VEIN SYNC READ",
+            "VEIN SYNC READ 42",
+            "VEIN SYNC READ 9 STUDY",
+            "VEIN SYNC READ 101 STUDY",
+            "VEIN SYNC READ 42 FOO",
+            "VEIN SYNC READ 42 STUDY 1",
             "VEIN SYNC WRITE",
             "VEIN SYNC WRITE 13",
             "VEIN SYNC WRITE 13 5",
