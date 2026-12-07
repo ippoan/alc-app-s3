@@ -1764,7 +1764,7 @@ pub fn parse_miss_log(text: &str) -> Option<MissScore> {
 pub const MATCH_LOG_LINE_MAX: usize = 400;
 
 /// `VEIN MATCHLOG <最後の塊の行を ` | ` でつないだもの>` (表示できる ASCII だけ、[`MATCH_LOG_LINE_MAX`] で切る)。
-/// 不一致と指紋互換だけで当たった回に、照合の応答の前に出す (塊の形を後から読むため)。塊が無ければ `None`
+/// 照合の応答の前に、当たり外れに関係なく出す (塊の形と学習の書き込みを後から読むため)。塊が無ければ `None`
 pub fn match_log_line(text: &str) -> Option<String> {
     let block = last_match_block(text)?;
     let body: String = block
@@ -1849,16 +1849,14 @@ fn read_match_log(port: &mut dyn Port, t: &Timeouts) -> Option<String> {
 
 /// 照合 1 回の応答の行。`log` は直後に読んだ動作記録 (読めなければ `None`)、`line` は応答の行を組む関数
 /// ([`identify_line`] / [`verify_line`])。当たりは点数 ([`parse_match_log`]) を、不一致は `VEIN NOMATCH` の
-/// 後ろに点数 ([`parse_miss_log`]) を付ける。不一致・指紋互換だけで当たった回・点数が読めなかった回は、
-/// その前に [`match_log_line`] を出す
+/// 後ろに点数 ([`parse_miss_log`]) を付ける。動作記録が読めた回は当たり外れに関係なく、その前に
+/// [`match_log_line`] を出す — 静脈で当たった回も、モジュールが当たった枠の学習記録に書き足した跡
+/// (`2-NO:<n>` / `WriteUpdate:`) を後から読むため (Refs ippoan/alc-app#813)
 fn match_lines(hit: Option<u32>, log: Option<&str>, line: impl Fn(Option<u32>, Option<MatchScore>) -> String) -> Vec<String> {
     let score = hit.zip(log).and_then(|(id, l)| parse_match_log(l, id));
     let miss = hit.is_none().then(|| log.and_then(parse_miss_log)).flatten();
     let mut lines = Vec::new();
-    // 静脈で当たっても点数が 0 (`->A:` の行が読めない形) なら塊を出す — 記録の形の違いを後から読んで直すため
-    if hit.is_none() || score.is_none_or(|s| s.via == MatchVia::Fp || s.score == 0) {
-        lines.extend(log.and_then(match_log_line));
-    }
+    lines.extend(log.and_then(match_log_line));
     lines.push(format!("{}{}", line(hit, score), miss.map(|m| m.suffix()).unwrap_or_default()));
     lines
 }
@@ -3722,8 +3720,8 @@ mod tests {
     fn identify_and_verify_append_the_score_when_the_log_is_readable() {
         let script = with_debug(vec![connected(), finger(Some(1)), verified(Some(15))], LOG_FV);
         assert_eq!(
-            run_t(Command::Identify, script),
-            vec!["VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15"]
+            run_t(Command::Identify, script).last().unwrap(),
+            "VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15"
         );
         let script = with_debug(vec![connected(), finger(Some(1)), verified(Some(15))], LOG_FP);
         assert_eq!(
@@ -3735,8 +3733,8 @@ mod tests {
         big.push_str(LOG_FV);
         let script = with_debug(vec![connected(), finger(Some(1)), verified(Some(15))], &big);
         assert_eq!(
-            run_t(Command::Identify, script),
-            vec!["VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15"]
+            run_t(Command::Identify, script).last().unwrap(),
+            "VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15"
         );
         // 要求は GET_DEBUG (データ無し) → READ_DATA 種別 0x26
         let mut port = FakePort::new(with_debug(vec![connected(), finger(Some(1)), verified(Some(15))], LOG_FV));
@@ -3828,13 +3826,27 @@ mod tests {
         );
         // 記録に塊が無ければ点数も塊も付けない
         assert_eq!(run_t(Command::Identify, with_debug(miss(), "no block")), vec!["VEIN NOMATCH"]);
-        // 指紋互換だけで当たった回は塊を前に出す。静脈で当たった回は出さない
+        // 指紋互換だけで当たった回も塊を前に出す
         let hit = || vec![connected(), finger(Some(1)), verified(Some(15))];
         let lines = run_t(Command::Verify(15), with_debug(hit(), LOG_FP));
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("VEIN MATCHLOG Match.User:15, 0 | PS_Search OK:FV=0(0),FP=15"));
         assert_eq!(lines[1], "VEIN VERIFIED 15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
-        assert_eq!(run_t(Command::Identify, with_debug(hit(), LOG_FV)).len(), 1);
+        // 静脈で普通に当たった回も塊を結果の行の前に 1 行出す (学習の書き込みを後から読むため、#813)
+        assert_eq!(
+            run_t(Command::Identify, with_debug(hit(), LOG_FV)),
+            vec![
+                "VEIN MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
+                "VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
+            ]
+        );
+        assert_eq!(
+            run_t(Command::Verify(15), with_debug(hit(), LOG_FV)),
+            vec![
+                "VEIN MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
+                "VEIN VERIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
+            ]
+        );
         // 静脈で当たったが点数の行が読めない塊 (実機 2026-11-02、Vein Base の 1:N) は塊も出す
         let unread = "PS_GenChar OK:1\nIDENTT1->:10, 1, 72, 0\nPS_Search OK:FV=10(10),FP=10\nUSER:10, th[67, 61, 76], U10, R1, MS:200\n";
         assert_eq!(
@@ -4100,6 +4112,7 @@ mod tests {
             lines,
             vec![
                 "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | XG_Create:0,842,125",
+                "VEIN MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
                 "VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
                 "VEIN RECORD 1 0 DEEDDEED",
                 "VEIN RECORD 1 END 4",
