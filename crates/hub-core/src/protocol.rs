@@ -773,7 +773,17 @@ pub fn parse_line(line: &str, default_qr_timeout_ms: u64) -> Result<Option<HostC
                 }
                 _ => return Err("ERR VEIN: SECURITY は引数なし (読む) か 0〜2 です".into()),
             },
-            _ => return Err("ERR VEIN: CAPTURE|SAY|FINGER?|ENROLL|IDENTIFY|VERIFY|SYNC|SECURITY|TEST が必要です".into()),
+            // 待機中の自動の照合 (Refs ippoan/alc-app#813)
+            Some("AUTO") => match (
+                it.next().map(|s| s.to_ascii_uppercase()).as_deref(),
+                it.next().map(|n| n.parse::<u16>().ok().filter(|n| (1..=crate::vein::AUTO_SECS_MAX).contains(n))),
+                it.next(),
+            ) {
+                (Some("OFF"), None, None) => HostCommand::Vein(crate::vein::Command::Auto(None)),
+                (Some("ON"), Some(Some(n)), None) => HostCommand::Vein(crate::vein::Command::Auto(Some(n))),
+                _ => return Err("ERR VEIN: AUTO は ON <1〜300> か OFF です".into()),
+            },
+            _ => return Err("ERR VEIN: CAPTURE|SAY|FINGER?|ENROLL|IDENTIFY|VERIFY|SYNC|SECURITY|AUTO|TEST が必要です".into()),
         },
         // `PAIR` または `BLE PAIR`
         "PAIR" => HostCommand::BlePair,
@@ -1711,7 +1721,7 @@ mod tests {
         assert!(parse_line("VEIN SAY HELLO", T).is_err());
         assert_eq!(
             parse_line("VEIN", T),
-            Err("ERR VEIN: CAPTURE|SAY|FINGER?|ENROLL|IDENTIFY|VERIFY|SYNC|SECURITY|TEST が必要です".into())
+            Err("ERR VEIN: CAPTURE|SAY|FINGER?|ENROLL|IDENTIFY|VERIFY|SYNC|SECURITY|AUTO|TEST が必要です".into())
         );
         assert!(parse_line("VEIN ENROLL", T).is_err());
         // 試験用 (モジュール自身の登録と照合)。ID は 2〜9 だけ
@@ -1839,6 +1849,30 @@ mod tests {
         );
         // `?` の無い形は受けない
         assert!(parse_line("VEIN FINGER", T).is_err());
+    }
+
+    #[test]
+    fn vein_auto_parse() {
+        use crate::vein::Command;
+        let ok = |c: Command| Ok(Some(HostCommand::Vein(c)));
+        assert_eq!(parse_line("VEIN AUTO ON 1", T), ok(Command::Auto(Some(1))));
+        assert_eq!(parse_line("vein auto on 300", T), ok(Command::Auto(Some(300))));
+        assert_eq!(parse_line("VEIN AUTO OFF", T), ok(Command::Auto(None)));
+        assert_eq!(parse_line("vein auto off", T), ok(Command::Auto(None)));
+        for bad in [
+            "VEIN AUTO",
+            "VEIN AUTO ON",
+            "VEIN AUTO ON 0",
+            "VEIN AUTO ON 301",
+            "VEIN AUTO ON -1",
+            "VEIN AUTO ON x",
+            "VEIN AUTO ON 70000",
+            "VEIN AUTO ON 5 6",
+            "VEIN AUTO OFF 5",
+            "VEIN AUTO MAYBE",
+        ] {
+            assert_eq!(parse_line(bad, T), Err("ERR VEIN: AUTO は ON <1〜300> か OFF です".into()), "{bad:?}");
+        }
     }
 
     #[test]
