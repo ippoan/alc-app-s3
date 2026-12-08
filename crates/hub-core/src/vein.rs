@@ -899,6 +899,9 @@ pub enum Command {
     SyncReadStudy(u32),
     /// `VEIN SECURITY [<0-2>]`: 照合の厳しさ (安全レベル) を読む (`None`) / 書いて読み直す (`Some`)
     Security(Option<u8>),
+    /// `VEIN AUTO ON <秒>` (`Some`) / `VEIN AUTO OFF` (`None`): 待機中の見張りが指を見つけたら、ファームが自分で
+    /// 素の IDENTIFY を走らせる ([`AutoIdentify`])。UART には触れない (vein スレッドが状態だけ持つ)
+    Auto(Option<u16>),
 }
 
 /// `VEIN SYNC WRITE …`。外から受けた登録データを ID へ書く。
@@ -2033,6 +2036,8 @@ pub fn run(
             Some(level) => write_security(port, t, level),
         }
         .map(|level| vec![security_line(level)]),
+        // vein スレッドが先に受けて状態を替える。ここへ来るのは応答の行を組むときだけ
+        Command::Auto(secs) => Ok(vec![auto_ok_line(secs)]),
     };
     lines.unwrap_or_else(|e| vec![err_line(e)])
 }
@@ -2187,6 +2192,62 @@ impl FingerWatch {
                 WatchPoll::Idle
             }
         }
+    }
+}
+
+/// `VEIN AUTO ON <秒>` の秒数の範囲
+pub const AUTO_SECS_MAX: u16 = 300;
+
+/// `VEIN AUTO` の状態 (Refs ippoan/alc-app#813)。有効の間に見張りが「無い → 有る」を見たら、画面との往復を
+/// 挟まずにファームが素の `VEIN IDENTIFY` を走らせる。OFF に戻るのは期限切れ・ほかの `VEIN …` 命令
+/// ([`AutoIdentify::on_other_command`])・再起動 (スレッドの局所変数なので消える)。
+/// 時刻はスレッドの起動からのミリ秒 (単調)
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoIdentify {
+    /// 有効の期限 (この時刻を過ぎたら OFF)。`None` は OFF
+    until_ms: Option<u64>,
+}
+
+impl AutoIdentify {
+    /// `VEIN AUTO ON <秒>` (`Some`) / `VEIN AUTO OFF` (`None`) を受けた
+    pub fn set(&mut self, secs: Option<u16>, now_ms: u64) {
+        self.until_ms = secs.map(|s| now_ms + u64::from(s) * 1000);
+    }
+
+    /// ほかの `VEIN …` 命令を受けた (画面が自分で操作を始めた) ので OFF にする
+    pub fn on_other_command(&mut self) {
+        self.until_ms = None;
+    }
+
+    /// 見張りが `EVT VEIN FINGER` を出した直後に呼ぶ。有効なら走らせる照合 (素の IDENTIFY) を返す。
+    /// 期限を過ぎていたら OFF にして `None`
+    pub fn on_finger(&mut self, now_ms: u64) -> Option<Command> {
+        match self.until_ms {
+            Some(until) if now_ms < until => Some(Command::Identify),
+            _ => {
+                self.until_ms = None;
+                None
+            }
+        }
+    }
+}
+
+/// `VEIN AUTO` の応答行: `OK VEIN AUTO ON <秒>` / `OK VEIN AUTO OFF`
+pub fn auto_ok_line(secs: Option<u16>) -> String {
+    match secs {
+        Some(s) => format!("OK VEIN AUTO ON {s}"),
+        None => "OK VEIN AUTO OFF".into(),
+    }
+}
+
+/// 自動の照合の結果の行: 素の IDENTIFY の行の先頭 `VEIN ` を `EVT VEIN AUTO ` に、`ERR VEIN ` を
+/// `EVT VEIN AUTO ERR ` に置き換える。画面の arbiter は応答を行の中から探すので、書き換えた行に
+/// `VEIN IDENTIFIED ` / `VEIN NOMATCH` / `VEIN MATCHLOG` を残さない (直後の画面の要求の応答と取り違えるため)
+pub fn auto_line(line: &str) -> String {
+    if let Some(rest) = line.strip_prefix("ERR VEIN ") {
+        format!("EVT VEIN AUTO ERR {rest}")
+    } else {
+        format!("EVT VEIN AUTO {}", line.strip_prefix("VEIN ").unwrap_or(line))
     }
 }
 
@@ -3998,6 +4059,62 @@ mod tests {
         let long = format!("PS_GenChar OK\n\u{1}{}\n", "x".repeat(1000));
         let line = match_log_line(&long).unwrap();
         assert_eq!(line, format!("VEIN MATCHLOG {}", "x".repeat(MATCH_LOG_LINE_MAX)));
+    }
+
+    #[test]
+    fn auto_identify_state() {
+        let mut a = AutoIdentify::default();
+        // OFF の間は指を見ても照合しない
+        assert_eq!(a.on_finger(0), None);
+        a.set(Some(30), 1_000);
+        assert_eq!(a.on_finger(1_000), Some(Command::Identify));
+        assert_eq!(a.on_finger(30_999), Some(Command::Identify));
+        // 期限ちょうどで切れ、以後は OFF のまま
+        assert_eq!(a.on_finger(31_000), None);
+        assert_eq!(a, AutoIdentify::default());
+        a.set(Some(AUTO_SECS_MAX), 0);
+        assert_eq!(a.on_finger(299_999), Some(Command::Identify));
+        // ほかの VEIN 命令で OFF
+        a.on_other_command();
+        assert_eq!(a.on_finger(1), None);
+        // OFF 命令
+        a.set(Some(5), 0);
+        a.set(None, 1);
+        assert_eq!(a.on_finger(2), None);
+    }
+
+    #[test]
+    fn auto_lines() {
+        assert_eq!(auto_ok_line(Some(60)), "OK VEIN AUTO ON 60");
+        assert_eq!(auto_ok_line(None), "OK VEIN AUTO OFF");
+        // run を通っても同じ応答 (スレッドが先に受けるので本来は来ない)
+        assert_eq!(run_t(Command::Auto(Some(5)), vec![]), vec!["OK VEIN AUTO ON 5"]);
+        assert_eq!(run_t(Command::Auto(None), vec![]), vec!["OK VEIN AUTO OFF"]);
+        let hit = || vec![connected(), finger(Some(1)), verified(Some(15))];
+        let miss = || vec![connected(), finger(Some(1)), verified(None)];
+        let auto = |lines: Vec<String>| lines.iter().map(|l| auto_line(l)).collect::<Vec<_>>();
+        let hit_lines = auto(run_t(Command::Identify, with_debug(hit(), LOG_FV)));
+        assert_eq!(
+            hit_lines,
+            vec![
+                "EVT VEIN AUTO MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
+                "EVT VEIN AUTO IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
+            ]
+        );
+        let miss_lines = auto(run_t(Command::Identify, with_debug(miss(), BLOCK_MISS)));
+        assert_eq!(miss_lines[1], "EVT VEIN AUTO NOMATCH BEST=10 SCORE=80 THS=61,85,83");
+        assert_eq!(auto(run_t(Command::Identify, miss())), vec!["EVT VEIN AUTO NOMATCH"]);
+        // モジュールが答えない
+        let err_lines = auto(run_t(Command::Identify, vec![]));
+        assert_eq!(err_lines, vec![format!("EVT VEIN AUTO ERR {}", VeinError::NoModule.reason())]);
+        // 画面の arbiter が応答と取り違える部分文字列を含めない
+        for l in hit_lines.iter().chain(&miss_lines).chain(&err_lines) {
+            for bad in ["VEIN IDENTIFIED ", "VEIN NOMATCH", "VEIN MATCHLOG", "ERR VEIN"] {
+                assert!(!l.contains(bad), "{l:?} に {bad:?}");
+            }
+        }
+        // 先頭が VEIN でない行はそのまま後ろに付ける
+        assert_eq!(auto_line("X"), "EVT VEIN AUTO X");
     }
 
     #[test]

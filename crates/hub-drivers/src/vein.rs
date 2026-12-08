@@ -17,7 +17,9 @@
 //!
 //! **指の見張り** (ippoan/alc-app#436): 読み取りスレッドは依頼が無い回だけ指の有無を
 //! 問い合わせ ([`proto::FingerWatch`])、「無い → 有る」に変わったときに `EVT VEIN FINGER` を
-//! 1 行出す。照合 (`VEIN CAPTURE`) を始めるのは画面。UART に触るのはこのスレッドだけなので、
+//! 1 行出す。照合 (`VEIN CAPTURE`) を始めるのは画面。ただし画面が `VEIN AUTO ON <秒>` で有効にした間は、
+//! `EVT VEIN FINGER` の直後にこのスレッドが自分で素の `VEIN IDENTIFY` を走らせ、結果を `EVT VEIN AUTO …` で
+//! 出す ([`proto::AutoIdentify`]、ippoan/alc-app#813)。UART に触るのはこのスレッドだけなので、
 //! 読み取り中は問い合わせない (直列)。非対応 (`01 10`) なら `EVT VEIN FINGER UNSUPPORTED`
 //! を 1 回出して見張りをやめる
 //!
@@ -213,18 +215,26 @@ pub fn start(
             let mut raw_queue = proto::RawQueue::default();
             // `VEIN TEST RAWGAP` で決めた、ためた枠の間の間隔 (ms)
             let mut raw_gap = 0u32;
+            // `VEIN AUTO` (待機中の自動の照合)。再起動で OFF に戻る (局所変数)。時刻はスレッドの起動から
+            let started = std::time::Instant::now();
+            let now_ms = || started.elapsed().as_millis() as u64;
+            let mut auto = proto::AutoIdentify::default();
             loop {
-                let req = match capture_rx
+                // `from_auto`: 画面の依頼ではなく、見張りが指を見て合成した照合 (結果の行を `EVT VEIN AUTO …` にする)
+                let (req, from_auto) = match capture_rx
                     .recv_timeout(Duration::from_millis(u64::from(watch.interval_ms())))
                 {
-                    Ok(req) => req,
+                    Ok(req) => (req, false),
                     Err(RecvTimeoutError::Timeout) => {
+                        let mut fired = None;
                         // 依頼が無い回だけ問い合わせる
                         if watching {
                             match watch.poll(&mut port, &Timeouts::DEFAULT) {
                                 proto::WatchPoll::Idle => {}
                                 proto::WatchPoll::Finger => {
-                                    alc_hub_common::evtlog::emit("EVT VEIN FINGER")
+                                    alc_hub_common::evtlog::emit("EVT VEIN FINGER");
+                                    // 有効なら画面との往復を挟まずに素の IDENTIFY を走らせる (下の Run 経路へ流す)
+                                    fired = auto.on_finger(now_ms());
                                 }
                                 proto::WatchPoll::Unsupported => {
                                     watching = false;
@@ -244,10 +254,23 @@ pub fn start(
                                 }
                             }
                         }
-                        continue;
+                        match fired {
+                            Some(cmd) => (Request::Run(cmd), true),
+                            None => continue,
+                        }
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
+                if !from_auto {
+                    // `VEIN AUTO` は状態を替えるだけ (UART に触れない)。ほかの `VEIN …` 命令は画面が自分で
+                    // 操作を始めたので OFF に戻す
+                    if let Request::Run(proto::Command::Auto(secs)) = req {
+                        auto.set(secs, now_ms());
+                        emit_whole_line(&proto::auto_ok_line(secs));
+                        continue;
+                    }
+                    auto.on_other_command();
+                }
                 if let Request::Finger = req {
                     let line = match proto::connect(&mut port, &Timeouts::DEFAULT) {
                         Ok(()) => {
@@ -356,8 +379,13 @@ pub fn start(
                     // 行は 1 行ずつ 1 回の write で出す (VEIN RECORD は 1 行 2 千文字を超える)。
                     // 受けたデータ・読んだ記録はここから先ログに出さない
                     // KEEP LATE は結果の行を後ろの撮影より先に出す (run_each が出せた順に渡す)
+                    // 自動の照合の結果は `VEIN ` → `EVT VEIN AUTO ` に書き換えて出す (画面の要求の応答と取り違えないため)
                     proto::run_each(cmd, &mut assembling, &mut port, &Timeouts::DEFAULT, &mut on_prompt, &mut |line| {
-                        emit_whole_line(&line)
+                        if from_auto {
+                            emit_whole_line(&proto::auto_line(&line))
+                        } else {
+                            emit_whole_line(&line)
+                        }
                     });
                     if touches {
                         watch.after_capture();
