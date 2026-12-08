@@ -1406,8 +1406,9 @@ pub fn record_lines(id: u32, record: &[u8]) -> Vec<String> {
 }
 
 /// 照合の前に、指が置かれたのを見てから待つ時間 (ミリ秒)。触れた瞬間に撮ると置ききる前になり、
-/// 点数の付かない落ち方が増えた (ippoan/alc-app#436 の実測)
-pub const IDENTIFY_SETTLE_MS: u32 = 200;
+/// 点数の付かない落ち方が増えた (ippoan/alc-app#436 の実測)。
+/// 2026-12 に 100 へ縮めた (ippoan/alc-app#813)。落ち方が増えたら 200 に戻す
+pub const IDENTIFY_SETTLE_MS: u32 = 100;
 /// 指が置かれるのを待つ間の問い合わせ間隔 (ミリ秒)
 pub const SETTLE_POLL_MS: u32 = 50;
 
@@ -2102,7 +2103,7 @@ pub fn finger_state(port: &mut dyn Port, t: &Timeouts) -> FingerReply {
 }
 
 /// 見張りの問い合わせ間隔 (ミリ秒)。連続で失敗している間は延ばす
-pub const WATCH_INTERVAL_MS: u32 = 200;
+pub const WATCH_INTERVAL_MS: u32 = 100;
 /// 連続で失敗しているときの間隔
 pub const WATCH_BACKOFF_MS: u32 = 5_000;
 /// この回数だけ続けて失敗したら間隔を延ばす
