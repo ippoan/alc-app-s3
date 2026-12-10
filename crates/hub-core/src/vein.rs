@@ -1438,9 +1438,12 @@ pub fn identify(
     verify_settled(port, t, 0, on_prompt)
 }
 
+/// [`capture_identify`] の結果: (撮った記録, 当たった ID, 照合の直後に読んだ動作記録)
+pub type KeepCapture = (Vec<u8>, Option<u32>, Option<String>);
+
 /// 本番の「撮って照合」(`VEIN IDENTIFY KEEP`): 接続 → 重複登録の検査を読み、入っていれば切る → 作業用 ID
 /// ([`SCRATCH_ID`]) に 1 本撮る → 読み出す → 作業用 ID を消す → **指を離させずに** 1:N 照合 (VERIFY 0) →
-/// 重複登録の検査を元に戻す (途中で失敗しても戻す)。返すのは (撮った記録, 当たった ID)。
+/// 重複登録の検査を元に戻す (途中で失敗しても戻す) → 動作記録を読む。返すのは (撮った記録, 当たった ID, 動作記録)。
 ///
 /// - 撮影は置かれている指をそのまま撮る (2026-11-03 実機: 乗っている指から 1.0 秒)。照合は乗ったままの指を撮る
 ///   (同 0.6 秒)。撮影と照合の間に別の命令 (読み出し・消去) を挟む — 挟まないと照合が次の置き直しを待つ
@@ -1448,11 +1451,13 @@ pub fn identify(
 /// - 作業用 ID は照合の前に消す — 残すと照合が撮ったばかりの写しに当たる (同日の実機で再現)
 /// - **途中の「離して」(`Prompt::Release`) は `on_prompt` へ渡さない** (端末は離してを鳴らすので、照合の前に指が
 ///   離れる)。当たったときだけ最後に 1 回渡す。外れたときに何を鳴らすかはホストが決める
+/// - 指紋互換の層だけで当たった回 ([`fp_hit`]) は外れと同じで「離して」を渡さない。そのため動作記録は
+///   「離して」の前にここで読む (Refs ippoan/alc-app#861)
 pub fn capture_identify(
     port: &mut dyn Port,
     t: &Timeouts,
     on_prompt: &mut dyn FnMut(Prompt),
-) -> Result<(Vec<u8>, Option<u32>), VeinError> {
+) -> Result<KeepCapture, VeinError> {
     connect(port, t)?;
     let info = exchange(port, t, CMD_GET_SYSTEM_INFO, &[])?;
     setting_ok(&info)?;
@@ -1469,10 +1474,12 @@ pub fn capture_identify(
     if dup != 0 {
         let _ = exchange(port, t, CMD_SET_DUP_CHECK, &[dup]);
     }
-    if matches!(got, Ok((_, Some(_)))) {
+    let (record, hit) = got?;
+    let log = read_match_log(port, t);
+    if accepted_hit(hit, log.as_deref()).is_some() {
         on_prompt(Prompt::Release);
     }
-    got
+    Ok((record, hit, log))
 }
 
 /// [`capture_identify`] の本体 (重複登録の検査を切った後)。作業用 ID は読み出しの成否にかかわらず照合の前に消す
@@ -1502,7 +1509,8 @@ pub const KEEP_LATE_FINGER_MS: u32 = 2_000;
 /// `VEIN KEEP SKIP <理由>`。
 ///
 /// - 行は出せた順に `emit` へ渡す。結果が `VEIN IDENTIFIED` なら、その後に必ず `KEEP DONE` か `KEEP SKIP` が 1 行続く。
-///   `VEIN NOMATCH` と `ERR VEIN` の後には何も続かない (外れた回は撮らない)
+///   `VEIN NOMATCH` と `ERR VEIN` の後には何も続かない (外れた回は撮らない)。指紋互換の層だけで当たった回 ([`fp_hit`]) も
+///   `VEIN NOMATCH FPHIT=<id> …` で外れと同じ (撮らず、「離して」も渡さない)
 /// - 照合の前に `VEIN CAPLOG` (照合の撮影の明るさ) を出す (動作記録に照合の撮影の行が読めたときだけ)
 /// - 照合の途中の「離して」は渡さない。当たったら後ろの撮影でモジュールが撮れた合図を返した時点で 1 回だけ渡す
 ///   (撮る前に指が離れないように。読み出し・消去・重複の戻しはその後ろなので利用者を待たせない)。撮れずに終わった回
@@ -1547,7 +1555,7 @@ pub fn identify_keep_late(port: &mut dyn Port, t: &Timeouts, on_prompt: &mut dyn
     for line in match_lines(hit, log.as_deref(), identify_line) {
         emit(line);
     }
-    if hit.is_none() {
+    if accepted_hit(hit, log.as_deref()).is_none() {
         restore_dup(port);
         return;
     }
@@ -1913,14 +1921,34 @@ fn read_match_log(port: &mut dyn Port, t: &Timeouts) -> Option<String> {
 /// ([`identify_line`] / [`verify_line`])。当たりは点数 ([`parse_match_log`]) を、不一致は `VEIN NOMATCH` の
 /// 後ろに点数 ([`parse_miss_log`]) を付ける。動作記録が読めた回は当たり外れに関係なく、その前に
 /// [`match_log_line`] を出す — 静脈で当たった回も、モジュールが当たった枠の学習記録に書き足した跡
-/// (`2-NO:<n>` / `WriteUpdate:`) を後から読むため (Refs ippoan/alc-app#813)
+/// (`2-NO:<n>` / `WriteUpdate:`) を後から読むため (Refs ippoan/alc-app#813)。
+/// 指紋互換の層だけで当たった回 ([`fp_hit`]) は不一致として `VEIN NOMATCH FPHIT=<id>` に当たりと同じ点数を付ける
 fn match_lines(hit: Option<u32>, log: Option<&str>, line: impl Fn(Option<u32>, Option<MatchScore>) -> String) -> Vec<String> {
-    let score = hit.zip(log).and_then(|(id, l)| parse_match_log(l, id));
-    let miss = hit.is_none().then(|| log.and_then(parse_miss_log)).flatten();
     let mut lines = Vec::new();
     lines.extend(log.and_then(match_log_line));
-    lines.push(format!("{}{}", line(hit, score), miss.map(|m| m.suffix()).unwrap_or_default()));
+    lines.push(match fp_hit(hit, log) {
+        Some((id, score)) => format!("VEIN NOMATCH FPHIT={id}{}", score.suffix()),
+        None => {
+            let score = hit.zip(log).and_then(|(id, l)| parse_match_log(l, id));
+            let miss = hit.is_none().then(|| log.and_then(parse_miss_log)).flatten();
+            format!("{}{}", line(hit, score), miss.map(|m| m.suffix()).unwrap_or_default())
+        }
+    });
     lines
+}
+
+/// モジュールが当てた `hit` が、動作記録 `log` で**指紋互換の層だけで通った** (`VIA=FP`) なら、その ID と点数。
+/// この回は不一致として扱う — 指紋互換の当たりは静脈の点数が 0 で、取り違えの疑いが強い (2026-12-09 本番で別人と
+/// 取り違え。Refs ippoan/alc-app#861)。動作記録が読めない・経路が分からない回は `None` (今までどおり当たり)
+fn fp_hit(hit: Option<u32>, log: Option<&str>) -> Option<(u32, MatchScore)> {
+    let id = hit?;
+    let score = parse_match_log(log?, id)?;
+    (score.via == MatchVia::Fp).then_some((id, score))
+}
+
+/// 当たりとして扱う ID ([`fp_hit`] の回は外れ)
+fn accepted_hit(hit: Option<u32>, log: Option<&str>) -> Option<u32> {
+    hit.filter(|_| fp_hit(hit, log).is_none())
 }
 
 /// `VEIN VERIFIED <id>` (点数が読めたら ` SCORE=<n> TH=<s1> VIA=FV|FP THS=<s0>,<s1>,<s2>` が続く) /
@@ -1996,12 +2024,12 @@ pub fn run(
     let lines = match cmd {
         Command::Enroll(id, templates) => enroll(port, t, id, templates, on_prompt).map(|rec| record_lines(id, &rec)),
         // 当たったときだけ撮った記録 (`VEIN RECORD 1 …`) を出し、続けて IDENTIFY と同じ結果の行
-        Command::IdentifyKeep | Command::IdentifyKeepAll => capture_identify(port, t, on_prompt).map(|(record, hit)| {
-            let log = read_match_log(port, t);
+        // (指紋互換の層だけの当たりは外れと同じ。[`fp_hit`])
+        Command::IdentifyKeep | Command::IdentifyKeepAll => capture_identify(port, t, on_prompt).map(|(record, hit, log)| {
             let all = cmd == Command::IdentifyKeepAll;
             // 撮影の明るさの行は当たっても外れても出す (当たった回と比べるため)
             let mut lines: Vec<String> = log.as_deref().and_then(capture_log_line).into_iter().collect();
-            if hit.is_some() || all {
+            if accepted_hit(hit, log.as_deref()).is_some() || all {
                 lines.extend(record_lines(SCRATCH_ID, &record));
             }
             lines.extend(match_lines(hit, log.as_deref(), identify_line));
@@ -3975,10 +4003,7 @@ mod tests {
             "VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15"
         );
         let script = with_debug(vec![connected(), finger(Some(1)), verified(Some(15))], LOG_FP);
-        assert_eq!(
-            run_t(Command::Verify(15), script).last().unwrap(),
-            "VEIN VERIFIED 15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15"
-        );
+        assert_eq!(run_t(Command::Verify(15), script).last().unwrap(), "VEIN NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
         // 4096 バイトまで複数の塊で読む
         let mut big = " ".repeat(DEBUG_LOG_MAX - LOG_FV.len());
         big.push_str(LOG_FV);
@@ -4103,12 +4128,15 @@ mod tests {
         );
         let miss_lines = auto(run_t(Command::Identify, with_debug(miss(), BLOCK_MISS)));
         assert_eq!(miss_lines[1], "EVT VEIN AUTO NOMATCH BEST=10 SCORE=80 THS=61,85,83");
+        // 指紋互換の層だけの当たりは自動の照合でも不一致 (#861)
+        let fp_lines = auto(run_t(Command::Identify, with_debug(hit(), LOG_FP)));
+        assert_eq!(fp_lines[1], "EVT VEIN AUTO NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
         assert_eq!(auto(run_t(Command::Identify, miss())), vec!["EVT VEIN AUTO NOMATCH"]);
         // モジュールが答えない
         let err_lines = auto(run_t(Command::Identify, vec![]));
         assert_eq!(err_lines, vec![format!("EVT VEIN AUTO ERR {}", VeinError::NoModule.reason())]);
         // 画面の arbiter が応答と取り違える部分文字列を含めない
-        for l in hit_lines.iter().chain(&miss_lines).chain(&err_lines) {
+        for l in hit_lines.iter().chain(&miss_lines).chain(&fp_lines).chain(&err_lines) {
             for bad in ["VEIN IDENTIFIED ", "VEIN NOMATCH", "VEIN MATCHLOG", "ERR VEIN"] {
                 assert!(!l.contains(bad), "{l:?} に {bad:?}");
             }
@@ -4133,12 +4161,12 @@ mod tests {
         );
         // 記録に塊が無ければ点数も塊も付けない
         assert_eq!(run_t(Command::Identify, with_debug(miss(), "no block")), vec!["VEIN NOMATCH"]);
-        // 指紋互換だけで当たった回も塊を前に出す
+        // 指紋互換だけで当たった回は不一致にし (#861)、塊を前に出す
         let hit = || vec![connected(), finger(Some(1)), verified(Some(15))];
         let lines = run_t(Command::Verify(15), with_debug(hit(), LOG_FP));
         assert_eq!(lines.len(), 2);
         assert!(lines[0].starts_with("VEIN MATCHLOG Match.User:15, 0 | PS_Search OK:FV=0(0),FP=15"));
-        assert_eq!(lines[1], "VEIN VERIFIED 15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
+        assert_eq!(lines[1], "VEIN NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
         // 静脈で普通に当たった回も塊を結果の行の前に 1 行出す (学習の書き込みを後から読むため、#813)
         assert_eq!(
             run_t(Command::Identify, with_debug(hit(), LOG_FV)),
@@ -4380,13 +4408,25 @@ mod tests {
         let mut port = FakePort::new(keep_script(&data, verified(Some(15))));
         let mut prompts = Vec::new();
         let got = capture_identify(&mut port, &Timeouts::DEFAULT, &mut |p| prompts.push(p));
-        assert_eq!(got, Ok((data.clone(), Some(15))));
+        assert_eq!(got, Ok((data.clone(), Some(15), None)));
         // 送った順: 接続 → 設定を読む → 重複を切る (0) → 作業用 ID 1 を消す → 1 本撮る → 読む ×2 → 作業用 ID を消す →
-        // 1:N 照合 (ID 0) → 重複を元 (1) に戻す
+        // 1:N 照合 (ID 0) → 重複を元 (1) に戻す → 動作記録を読む (読めなければ今までどおり当たり)
         let cmds: Vec<u8> = port.sent.iter().map(|p| p[3]).collect();
         assert_eq!(
             cmds,
-            vec![CMD_CONNECTION, CMD_GET_SYSTEM_INFO, CMD_SET_DUP_CHECK, CMD_CLEAR_ENROLL, CMD_ENROLL, CMD_READ_ENROLL, CMD_READ_DATA, CMD_CLEAR_ENROLL, CMD_VERIFY, CMD_SET_DUP_CHECK]
+            vec![
+                CMD_CONNECTION,
+                CMD_GET_SYSTEM_INFO,
+                CMD_SET_DUP_CHECK,
+                CMD_CLEAR_ENROLL,
+                CMD_ENROLL,
+                CMD_READ_ENROLL,
+                CMD_READ_DATA,
+                CMD_CLEAR_ENROLL,
+                CMD_VERIFY,
+                CMD_SET_DUP_CHECK,
+                CMD_GET_DEBUG
+            ]
         );
         assert_eq!(port.sent[2], command(CMD_SET_DUP_CHECK, &[0]).to_vec());
         assert_eq!(&port.sent[4][6..11], &[1, 0, 0, 0, 0]);
@@ -4406,13 +4446,13 @@ mod tests {
         let mut port = FakePort::new(script);
         let mut prompts = Vec::new();
         let got = capture_identify(&mut port, &Timeouts::DEFAULT, &mut |p| prompts.push(p));
-        assert_eq!(got, Ok((data, None)));
+        assert_eq!(got, Ok((data, None, None)));
         assert!(port.sent.iter().all(|p| p[3] != CMD_SET_DUP_CHECK));
         assert!(!prompts.contains(&Prompt::Release));
     }
 
     /// 途中経過を捨てて `VEIN IDENTIFY KEEP` の本体を回す (失敗の試験は途中経過が来る前に止まるものが多いので 1 つにまとめる)
-    fn keep(port: &mut FakePort) -> Result<(Vec<u8>, Option<u32>), VeinError> {
+    fn keep(port: &mut FakePort) -> Result<KeepCapture, VeinError> {
         capture_identify(port, &Timeouts::DEFAULT, &mut |_| {})
     }
 
@@ -4663,6 +4703,67 @@ mod tests {
             vec!["VEIN RECORD 1 0 DEEDDEED", "VEIN RECORD 1 END 4", "VEIN NOMATCH"]
         );
         assert_eq!(run_t(Command::IdentifyKeep, vec![connected(), Some(reply(CMD_GET_SYSTEM_INFO, &[XG_ERR_FAIL, XG_ERR_NO_SUPPORT]))]), vec!["ERR VEIN UNSUPPORTED"]);
+    }
+
+    /// `cmd` を回し、出した行と途中経過を返す
+    fn run_p(cmd: Command, script: Vec<Option<Vec<u8>>>) -> (Vec<String>, Vec<Prompt>) {
+        let mut prompts = Vec::new();
+        let lines = super::run(cmd, &mut None, &mut FakePort::new(script), &Timeouts::DEFAULT, &mut |p| prompts.push(p));
+        (lines, prompts)
+    }
+
+    #[test]
+    fn fp_only_hits_are_nomatch_without_release_on_every_path() {
+        const FP: &str = "VEIN NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15";
+        let matchlog = match_log_line(LOG_FP).unwrap();
+        let hit = || vec![connected(), finger(Some(1)), verified(Some(15))];
+        // 素の IDENTIFY / VERIFY (VEIN AUTO もこの経路)。「離して」はモジュールの VERIFY の途中経過で当たり外れに
+        // 関係なく出るので、途中経過は外れた回と同じ
+        let miss = || vec![connected(), finger(Some(1)), verified(None)];
+        for cmd in [Command::Identify, Command::Verify(15)] {
+            let name = format!("{cmd:?}");
+            let (_, missed) = run_p(cmd.clone(), miss());
+            let (lines, prompts) = run_p(cmd, with_debug(hit(), LOG_FP));
+            assert_eq!(lines, vec![matchlog.clone(), FP.to_string()], "{name}");
+            assert_eq!(prompts, missed, "{name}");
+        }
+        // KEEP: 記録を出さず、「離して」も渡さない
+        let data = sample_chara(4);
+        let (lines, prompts) = run_p(Command::IdentifyKeep, with_debug(keep_script(&data, verified(Some(15))), LOG_FP));
+        assert_eq!(lines, vec![matchlog.clone(), FP.to_string()]);
+        assert!(!prompts.contains(&Prompt::Release));
+        // KEEP ALL: 外れの回と同じく記録は出す
+        let (lines, prompts) = run_p(Command::IdentifyKeepAll, with_debug(keep_script(&data, verified(Some(15))), LOG_FP));
+        assert_eq!(lines, vec!["VEIN RECORD 1 0 DEEDDEED".to_string(), "VEIN RECORD 1 END 4".into(), matchlog.clone(), FP.into()]);
+        assert!(!prompts.contains(&Prompt::Release));
+        // KEEP LATE: 結果の行で打ち切り、後ろの撮影をせず重複を戻す
+        let mut script = with_debug(late_head(1, verified(Some(15))), LOG_FP);
+        script.push(set_dup_ok());
+        let (lines, prompts, cmds) = late(script);
+        assert_eq!(&lines[lines.len() - 2..], &[matchlog, FP.to_string()]);
+        assert!(!prompts.contains(&Prompt::Release));
+        assert!(!cmds.contains(&CMD_ENROLL));
+        assert_eq!(cmds.last(), Some(&CMD_SET_DUP_CHECK));
+    }
+
+    #[test]
+    fn fv_hits_and_unreadable_logs_stay_hits() {
+        let data = sample_chara(4);
+        // 静脈で当たった KEEP は記録を出して「離して」を渡す
+        let (lines, prompts) = run_p(Command::IdentifyKeep, with_debug(keep_script(&data, verified(Some(15))), LOG_FV));
+        assert_eq!(lines[0], "VEIN RECORD 1 0 DEEDDEED");
+        assert_eq!(lines.last().unwrap(), "VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15");
+        assert_eq!(prompts.last(), Some(&Prompt::Release));
+        // 記録に塊が無い (経路が分からない) 回は今までどおり当たり
+        let (lines, prompts) = run_p(Command::IdentifyKeep, with_debug(keep_script(&data, verified(Some(15))), "no block"));
+        assert_eq!(lines, vec!["VEIN RECORD 1 0 DEEDDEED", "VEIN RECORD 1 END 4", "VEIN IDENTIFIED 15"]);
+        assert_eq!(prompts.last(), Some(&Prompt::Release));
+        let hit = || vec![connected(), finger(Some(1)), verified(Some(15))];
+        assert_eq!(run_t(Command::Verify(15), with_debug(hit(), "no block")), vec!["VEIN VERIFIED 15"]);
+        assert_eq!(fp_hit(None, Some(LOG_FP)), None);
+        assert_eq!(fp_hit(Some(15), None), None);
+        assert_eq!(accepted_hit(Some(15), Some(LOG_FV)), Some(15));
+        assert_eq!(accepted_hit(Some(15), Some(LOG_FP)), None);
     }
 
     #[test]
