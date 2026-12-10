@@ -1549,7 +1549,7 @@ pub fn identify_keep_late(port: &mut dyn Port, t: &Timeouts, on_prompt: &mut dyn
         }
     };
     let log = read_match_log(port, t);
-    if let Some(line) = log.as_deref().and_then(verify_capture_log_line) {
+    for line in verify_caplog(log.as_deref()) {
         emit(line);
     }
     for line in match_lines(hit, log.as_deref(), identify_line) {
@@ -1877,6 +1877,13 @@ pub fn verify_capture_log_line(text: &str) -> Option<String> {
     caplog_of(&all[start + 1..end])
 }
 
+/// 素の照合 (`VEIN IDENTIFY` / `VEIN VERIFY <id>`、待機中の `VEIN AUTO` も) の結果の前に出す
+/// `VEIN CAPLOG` ([`verify_capture_log_line`])。当たっても外れても出す — 外れが撮影の暗さ・指の浅さか、
+/// 照合かを当たった回と比べて読むため (KEEP / KEEP LATE だけが出していて、AUTO とやり直しの回が抜けていた)
+fn verify_caplog(log: Option<&str>) -> Vec<String> {
+    log.and_then(verify_capture_log_line).into_iter().collect()
+}
+
 /// 撮影の行 ([`CAPTURE_LOG_KEYS`]) だけを ` | ` でつないだ `VEIN CAPLOG …`。1 行も無ければ `None`
 fn caplog_of(lines: &[&str]) -> Option<String> {
     let body: String = lines
@@ -2042,10 +2049,13 @@ pub fn run(
         }
         Command::Identify => identify(port, t, on_prompt).map(|hit| {
             let log = read_match_log(port, t);
-            match_lines(hit, log.as_deref(), identify_line)
+            let mut lines = verify_caplog(log.as_deref());
+            lines.extend(match_lines(hit, log.as_deref(), identify_line));
+            lines
         }),
         Command::Verify(id) => verify_id(port, t, id, on_prompt).map(|hit| {
             let log = read_match_log(port, t);
+            let caplog = verify_caplog(log.as_deref());
             // モジュールの VERIFY <id> は指定外の ID に当たっても成功を返す (同じ指を 98・99 に入れて
             // VERIFY 99 → 98、2026-11-06 実機。引数を仕様の 10 バイトにしても同じ)。指定と違えば不一致
             let other = hit.filter(|&h| h != id);
@@ -2053,7 +2063,7 @@ pub fn run(
             if let (Some(o), Some(last)) = (other, lines.last_mut()) {
                 last.push_str(&format!(" OTHER={o}"));
             }
-            lines
+            caplog.into_iter().chain(lines).collect()
         }),
         Command::SyncWrite(w) => sync_write(slot, port, t, w).map(|line| vec![line]),
         Command::SyncClear(id) => clear(port, t, id).map(|()| vec![format!("VEIN SYNC CLEARED {id}")]),
@@ -4122,15 +4132,18 @@ mod tests {
         assert_eq!(
             hit_lines,
             vec![
+                // 撮影の明るさの行も先頭に出す (外れの回と比べるため)
+                "EVT VEIN AUTO CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | XG_Create:0,842,125",
                 "EVT VEIN AUTO MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
                 "EVT VEIN AUTO IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
             ]
         );
         let miss_lines = auto(run_t(Command::Identify, with_debug(miss(), BLOCK_MISS)));
-        assert_eq!(miss_lines[1], "EVT VEIN AUTO NOMATCH BEST=10 SCORE=80 THS=61,85,83");
+        assert_eq!(miss_lines[0], "EVT VEIN AUTO CAPLOG 0-Gray:120 | XG_Create:0,900,125");
+        assert_eq!(miss_lines[2], "EVT VEIN AUTO NOMATCH BEST=10 SCORE=80 THS=61,85,83");
         // 指紋互換の層だけの当たりは自動の照合でも不一致 (#861)
         let fp_lines = auto(run_t(Command::Identify, with_debug(hit(), LOG_FP)));
-        assert_eq!(fp_lines[1], "EVT VEIN AUTO NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
+        assert_eq!(fp_lines[2], "EVT VEIN AUTO NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
         assert_eq!(auto(run_t(Command::Identify, miss())), vec!["EVT VEIN AUTO NOMATCH"]);
         // モジュールが答えない
         let err_lines = auto(run_t(Command::Identify, vec![]));
@@ -4151,6 +4164,7 @@ mod tests {
         assert_eq!(
             run_t(Command::Identify, with_debug(miss(), BLOCK_MISS)),
             vec![
+                "VEIN CAPLOG 0-Gray:120 | XG_Create:0,900,125",
                 "VEIN MATCHLOG 1:N->A:10, 6,61,85,83,80,1 | 1:N->A:12, 6,50,60,70,41,1 | PS_Search FAIL",
                 "VEIN NOMATCH BEST=10 SCORE=80 THS=61,85,83",
             ]
@@ -4164,13 +4178,15 @@ mod tests {
         // 指紋互換だけで当たった回は不一致にし (#861)、塊を前に出す
         let hit = || vec![connected(), finger(Some(1)), verified(Some(15))];
         let lines = run_t(Command::Verify(15), with_debug(hit(), LOG_FP));
-        assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("VEIN MATCHLOG Match.User:15, 0 | PS_Search OK:FV=0(0),FP=15"));
-        assert_eq!(lines[1], "VEIN NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0], "VEIN CAPLOG 0-Gray:112 | XG_Create:0,949,125");
+        assert!(lines[1].starts_with("VEIN MATCHLOG Match.User:15, 0 | PS_Search OK:FV=0(0),FP=15"));
+        assert_eq!(lines[2], "VEIN NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
         // 静脈で普通に当たった回も塊を結果の行の前に 1 行出す (学習の書き込みを後から読むため、#813)
         assert_eq!(
             run_t(Command::Identify, with_debug(hit(), LOG_FV)),
             vec![
+                "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | XG_Create:0,842,125",
                 "VEIN MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
                 "VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
             ]
@@ -4178,6 +4194,7 @@ mod tests {
         assert_eq!(
             run_t(Command::Verify(15), with_debug(hit(), LOG_FV)),
             vec![
+                "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | XG_Create:0,842,125",
                 "VEIN MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
                 "VEIN VERIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
             ]
@@ -4716,6 +4733,7 @@ mod tests {
     fn fp_only_hits_are_nomatch_without_release_on_every_path() {
         const FP: &str = "VEIN NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15";
         let matchlog = match_log_line(LOG_FP).unwrap();
+        let caplog = verify_capture_log_line(LOG_FP).unwrap();
         let hit = || vec![connected(), finger(Some(1)), verified(Some(15))];
         // 素の IDENTIFY / VERIFY (VEIN AUTO もこの経路)。「離して」はモジュールの VERIFY の途中経過で当たり外れに
         // 関係なく出るので、途中経過は外れた回と同じ
@@ -4724,7 +4742,7 @@ mod tests {
             let name = format!("{cmd:?}");
             let (_, missed) = run_p(cmd.clone(), miss());
             let (lines, prompts) = run_p(cmd, with_debug(hit(), LOG_FP));
-            assert_eq!(lines, vec![matchlog.clone(), FP.to_string()], "{name}");
+            assert_eq!(lines, vec![caplog.clone(), matchlog.clone(), FP.to_string()], "{name}");
             assert_eq!(prompts, missed, "{name}");
         }
         // KEEP: 記録を出さず、「離して」も渡さない
