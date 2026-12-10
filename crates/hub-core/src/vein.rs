@@ -1410,8 +1410,9 @@ pub fn record_lines(id: u32, record: &[u8]) -> Vec<String> {
 
 /// 照合の前に、指が置かれたのを見てから待つ時間 (ミリ秒)。触れた瞬間に撮ると置ききる前になり、
 /// 点数の付かない落ち方が増えた (ippoan/alc-app#436 の実測)。
-/// 2026-12 に 100 へ縮めた (ippoan/alc-app#813)。落ち方が増えたら 200 に戻す
-pub const IDENTIFY_SETTLE_MS: u32 = 100;
+/// 2026-12 に 100 へ縮めた (ippoan/alc-app#813) が、静脈の層が候補を出さない不一致 (`FV=0`) が
+/// 増えたため一時的に 200 へ戻す (2026-12-10、Refs #352)。`VEIN CAPLOG` で撮影の明るさを見て決め直す
+pub const IDENTIFY_SETTLE_MS: u32 = 200;
 /// 指が置かれるのを待つ間の問い合わせ間隔 (ミリ秒)
 pub const SETTLE_POLL_MS: u32 = 50;
 
