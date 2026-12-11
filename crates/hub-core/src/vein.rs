@@ -1852,8 +1852,10 @@ pub fn match_log_line(text: &str) -> Option<String> {
 
 /// `VEIN IDENTIFY KEEP` が始まった印 (重複登録の検査を切った行。元から切れていれば作業用 ID を撮り始めた行)
 const KEEP_BLOCK_STARTS: [&str; 2] = ["Set DuCheck:0", "UserId 1,"];
-/// [`capture_log_line`] に残す行 (撮影 1 枚ごとの明るさ・赤外・指の検知・特徴量の作成)
-const CAPTURE_LOG_KEYS: [&str; 5] = ["Gray", "Ir", "CHECK FINGER", "lineW", "XG_Create"];
+/// [`capture_log_line`] に残す行 (撮影 1 枚ごとの明るさ・赤外・露出・指の検知・特徴量の作成)。
+/// 露出 (`++Expose: <値>`) は撮り直しのたびにモジュールが上げ、次の撮影に引き継ぐ。1 枚で撮れた回の後は
+/// 低い値に戻るので、撮影の明暗が 1 回おきに入れ替わる (2026-12-11 の測定台の実測)
+const CAPTURE_LOG_KEYS: [&str; 6] = ["Gray", "Ir", "Expose", "CHECK FINGER", "lineW", "XG_Create"];
 
 /// `VEIN CAPLOG <撮影の行を ` | ` でつないだもの>`: `VEIN IDENTIFY KEEP` の 2 回の撮影 (作業用 ID への 1 本と照合) の
 /// 明るさ (`Gray`)・赤外 (`Ir`) などの行。KEEP が始まった印 ([`KEEP_BLOCK_STARTS`]) より後だけを見る
@@ -4553,6 +4555,18 @@ mod tests {
     const LOG_ENROLL: &str = "[0]-Ir:29,40 Gray:118\nUserId 19, Times 1, ReTryTimes 3\n1-CHECK FINGER, gray = 26, 1\n\
         2-IrBright:18, 10\n[0]-Ir:18,10 Gray:21\nPS_GenChar OK\n0-Gray:59\n2-IrBright:56, 40\n[0]-Ir:56,40 Gray:78\n\
         XG_Create:0,1126,124\nWriteEnroll:19,1,0\n";
+
+    #[test]
+    fn caplog_keeps_the_expose_lines() {
+        let log = "CONNECT[1]OK!\nUSER:10, th[77, 79, 82], U10, R0, MS:274\n0-Gray:36\n2-IrBright:74, 40\n\
+                   [0]-Ir:74,40 Gray:44\n++Expose: 1172\n[1]-Ir:99,40 Gray:38\n++Expose: 1484\n[2]-Ir:99,40 Gray:62\n\
+                   XG_Create:0,907,126\nPS_GenChar OK:173\n1:N->A:10, 0,66,83,81,64,1\n";
+        assert_eq!(
+            verify_capture_log_line(log).unwrap(),
+            "VEIN CAPLOG 0-Gray:36 | 2-IrBright:74, 40 | [0]-Ir:74,40 Gray:44 | ++Expose: 1172 | \
+             [1]-Ir:99,40 Gray:38 | ++Expose: 1484 | [2]-Ir:99,40 Gray:62 | XG_Create:0,907,126"
+        );
+    }
 
     #[test]
     fn enroll_capture_log_line_keeps_the_lines_after_the_id_started() {
