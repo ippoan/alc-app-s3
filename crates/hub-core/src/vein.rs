@@ -1885,8 +1885,34 @@ fn verify_caplog(log: Option<&str>) -> Vec<String> {
     log.and_then(verify_capture_log_line).into_iter().collect()
 }
 
+/// `VEIN CAPLOG …` の登録版: 最後に ID `id` を撮り始めた行 (`UserId <id>,`) より後の撮影の行。撮り直しが続くと長く
+/// なるので、[`MATCH_LOG_LINE_MAX`] を超えたら**後ろ** (最後の撮影の側) を残す。印も撮影の行も無ければ `None`
+pub fn enroll_capture_log_line(text: &str, id: u32) -> Option<String> {
+    let all: Vec<&str> = text.split(['\n', '\r', '\0']).collect();
+    let mark = format!("UserId {id},");
+    let start = all.iter().rposition(|l| l.contains(&mark))?;
+    caplog_body(&all[start + 1..]).map(|body| {
+        let skip = body.chars().count().saturating_sub(MATCH_LOG_LINE_MAX);
+        format!("VEIN CAPLOG {}", body.chars().skip(skip).collect::<String>())
+    })
+}
+
+/// `VEIN ENROLL` の後に動作記録を読み、その回の撮影の明るさ ([`enroll_capture_log_line`]) を返す。
+/// モジュールが応答しなかった回 (無い・時間切れ・壊れた応答) は読まない (待ちを足さない)。読めなければ空
+fn enroll_caplog(port: &mut dyn Port, t: &Timeouts, id: u32, got: &Result<Vec<u8>, VeinError>) -> Vec<String> {
+    if matches!(got, Err(VeinError::NoModule | VeinError::Timeout | VeinError::ReadFail)) {
+        return Vec::new();
+    }
+    read_match_log(port, t).and_then(|log| enroll_capture_log_line(&log, id)).into_iter().collect()
+}
+
 /// 撮影の行 ([`CAPTURE_LOG_KEYS`]) だけを ` | ` でつないだ `VEIN CAPLOG …`。1 行も無ければ `None`
 fn caplog_of(lines: &[&str]) -> Option<String> {
+    caplog_body(lines).map(|body| format!("VEIN CAPLOG {}", body.chars().take(MATCH_LOG_LINE_MAX).collect::<String>()))
+}
+
+/// 撮影の行 ([`CAPTURE_LOG_KEYS`]) だけを ` | ` でつなぎ、表示できる ASCII だけにしたもの (長さは切らない)
+fn caplog_body(lines: &[&str]) -> Option<String> {
     let body: String = lines
         .iter()
         .map(|l| l.trim())
@@ -1895,9 +1921,8 @@ fn caplog_of(lines: &[&str]) -> Option<String> {
         .join(" | ")
         .chars()
         .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .take(MATCH_LOG_LINE_MAX)
         .collect();
-    (!body.is_empty()).then(|| format!("VEIN CAPLOG {body}"))
+    (!body.is_empty()).then_some(body)
 }
 
 /// 動作記録 (GET_DEBUG → READ_DATA 種別 0x26) を読む。接続済みであること
@@ -2030,7 +2055,13 @@ pub fn run(
     on_prompt: &mut dyn FnMut(Prompt),
 ) -> Vec<String> {
     let lines = match cmd {
-        Command::Enroll(id, templates) => enroll(port, t, id, templates, on_prompt).map(|rec| record_lines(id, &rec)),
+        Command::Enroll(id, templates) => {
+            let got = enroll(port, t, id, templates, on_prompt);
+            // 撮れても撮れなくても、その回の撮影の明るさを先に出す (画面が置き方の案内に使う。Refs #352)
+            let mut lines = enroll_caplog(port, t, id, &got);
+            lines.extend(got.map_or_else(|e| vec![err_line(e)], |rec| record_lines(id, &rec)));
+            Ok(lines)
+        }
         // 当たったときだけ撮った記録 (`VEIN RECORD 1 …`) を出し、続けて IDENTIFY と同じ結果の行
         // (指紋互換の層だけの当たりは外れと同じ。[`fp_hit`])
         Command::IdentifyKeep | Command::IdentifyKeepAll => capture_identify(port, t, on_prompt).map(|(record, hit, log)| {
@@ -4512,6 +4543,46 @@ mod tests {
     const LOG_KEEP_MISS: &str = "[0]-Ir:29,40 Gray:118\nSet DuCheck:0\nUserId 1, Times 1, ReTryTimes 2\n1-CHECK FINGER, gray = 25, 1\n\
         2-IrBright:26, 40\n[0]-Ir:26,40 Gray:97\nXG_Create:0,886,127\nPS_GenChar OK:171\nWriteEnroll:0,1,0\nPS_GenChar OK\n\
         &&&lineW:9\n&&&lineW:10\nIDENTT1->:0, 1, 0, 0\nIdent3:265\nPS_Search FAIL\nUSER:0, th[0, 0, 0], U0, R0, MS:265\nSet DuCheck:1\n";
+
+    /// 登録 (ID 19 に 1 本) の動作記録を縮めたもの: 前の回 → 19 を撮り始める → 静脈が写らず撮り直し → 撮れた
+    const LOG_ENROLL: &str = "[0]-Ir:29,40 Gray:118\nUserId 19, Times 1, ReTryTimes 3\n1-CHECK FINGER, gray = 26, 1\n\
+        2-IrBright:18, 10\n[0]-Ir:18,10 Gray:21\nPS_GenChar OK\n0-Gray:59\n2-IrBright:56, 40\n[0]-Ir:56,40 Gray:78\n\
+        XG_Create:0,1126,124\nWriteEnroll:19,1,0\n";
+
+    #[test]
+    fn enroll_capture_log_line_keeps_the_lines_after_the_id_started() {
+        assert_eq!(
+            enroll_capture_log_line(LOG_ENROLL, 19).unwrap(),
+            "VEIN CAPLOG 1-CHECK FINGER, gray = 26, 1 | 2-IrBright:18, 10 | [0]-Ir:18,10 Gray:21 | 0-Gray:59 | \
+             2-IrBright:56, 40 | [0]-Ir:56,40 Gray:78 | XG_Create:0,1126,124"
+        );
+        // 別の ID の印・撮影の行が無ければ出さない
+        assert_eq!(enroll_capture_log_line(LOG_ENROLL, 1), None);
+        assert_eq!(enroll_capture_log_line("UserId 19, Times 1\nWriteEnroll:19,1,0\n", 19), None);
+        // 長いときは後ろ (最後の撮影) を残す
+        let long = format!("UserId 19, Times 1\n{}[0]-Ir:56,40 Gray:78\n", "[0]-Ir:9,10 Gray:9\n".repeat(100));
+        let line = enroll_capture_log_line(&long, 19).unwrap();
+        assert_eq!(line.len(), "VEIN CAPLOG ".len() + MATCH_LOG_LINE_MAX);
+        assert!(line.ends_with("[0]-Ir:56,40 Gray:78"));
+    }
+
+    #[test]
+    fn enroll_emits_the_caplog_before_the_record_and_the_error() {
+        let data = sample_chara(4);
+        let ok = with_debug(vec![connected(), cleared(), enrolled(), size(4), Some(chunk(&data))], LOG_ENROLL);
+        let lines = run_t(Command::Enroll(19, 1), ok);
+        assert!(lines[0].starts_with("VEIN CAPLOG 1-CHECK FINGER"));
+        assert_eq!(lines[1..], ["VEIN RECORD 19 0 DEEDDEED".to_string(), "VEIN RECORD 19 END 4".to_string()]);
+        let miss = with_debug(vec![connected(), cleared(), Some(reply(CMD_ENROLL, &[XG_ERR_FAIL, XG_ERR_TIME_OUT]))], LOG_ENROLL);
+        let lines = run_t(Command::Enroll(19, 1), miss);
+        assert!(lines[0].ends_with("[0]-Ir:56,40 Gray:78 | XG_Create:0,1126,124"));
+        assert_eq!(lines[1], "ERR VEIN NO_FINGER");
+        // モジュールが居ない回は動作記録を読まない
+        let mut port = FakePort::new(vec![None]);
+        let lines = super::run(Command::Enroll(19, 1), &mut None, &mut port, &Timeouts::DEFAULT, &mut |_| {});
+        assert_eq!(lines, vec!["ERR VEIN NO_MODULE"]);
+        assert_eq!(port.sent.len(), 1);
+    }
 
     #[test]
     fn capture_log_line_keeps_the_capture_lines_of_the_last_keep() {
