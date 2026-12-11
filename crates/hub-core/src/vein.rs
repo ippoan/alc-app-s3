@@ -1854,8 +1854,23 @@ pub fn match_log_line(text: &str) -> Option<String> {
 const KEEP_BLOCK_STARTS: [&str; 2] = ["Set DuCheck:0", "UserId 1,"];
 /// [`capture_log_line`] に残す行 (撮影 1 枚ごとの明るさ・赤外・露出・指の検知・特徴量の作成)。
 /// 露出 (`++Expose: <値>`) は撮り直しのたびにモジュールが上げ、次の撮影に引き継ぐ。1 枚で撮れた回の後は
-/// 低い値に戻るので、撮影の明暗が 1 回おきに入れ替わる (2026-12-11 の測定台の実測)
-const CAPTURE_LOG_KEYS: [&str; 6] = ["Gray", "Ir", "Expose", "CHECK FINGER", "lineW", "XG_Create"];
+/// 低い値に戻るので、撮影の明暗が 1 回おきに入れ替わる (2026-12-11 の測定台の実測)。
+/// ほかに、今まで端末のログのどこにも載っていなかった撮影まわりの行も残す: `bH=` / `bL=` (撮影の終わりに出る
+/// 明るすぎ・暗すぎの印と推定)、`WaitFinger timeout` (指を待ちきれずに諦めた)、`error!#` (撮影の失敗)、
+/// `RECV PACKET TIMEOUT` (端末との通信の途切れ)
+const CAPTURE_LOG_KEYS: [&str; 11] = [
+    "Gray",
+    "Ir",
+    "Expose",
+    "bH=",
+    "bL=",
+    "CHECK FINGER",
+    "WaitFinger",
+    "error!",
+    "RECV PACKET",
+    "lineW",
+    "XG_Create",
+];
 
 /// `VEIN CAPLOG <撮影の行を ` | ` でつないだもの>`: `VEIN IDENTIFY KEEP` の 2 回の撮影 (作業用 ID への 1 本と照合) の
 /// 明るさ (`Gray`)・赤外 (`Ir`) などの行。KEEP が始まった印 ([`KEEP_BLOCK_STARTS`]) より後だけを見る
@@ -4167,7 +4182,7 @@ mod tests {
             hit_lines,
             vec![
                 // 撮影の明るさの行も先頭に出す (外れの回と比べるため)
-                "EVT VEIN AUTO CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | XG_Create:0,842,125",
+                "EVT VEIN AUTO CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | bH=1760 | XG_Create:0,842,125",
                 "EVT VEIN AUTO MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
                 "EVT VEIN AUTO IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
             ]
@@ -4213,14 +4228,14 @@ mod tests {
         let hit = || vec![connected(), finger(Some(1)), verified(Some(15))];
         let lines = run_t(Command::Verify(15), with_debug(hit(), LOG_FP));
         assert_eq!(lines.len(), 3);
-        assert_eq!(lines[0], "VEIN CAPLOG 0-Gray:112 | XG_Create:0,949,125");
+        assert_eq!(lines[0], "VEIN CAPLOG 0-Gray:112 | bH=3755 | XG_Create:0,949,125");
         assert!(lines[1].starts_with("VEIN MATCHLOG Match.User:15, 0 | PS_Search OK:FV=0(0),FP=15"));
         assert_eq!(lines[2], "VEIN NOMATCH FPHIT=15 SCORE=0 TH=0 VIA=FP THS=0,0,0 FV=0 FP=15");
         // 静脈で普通に当たった回も塊を結果の行の前に 1 行出す (学習の書き込みを後から読むため、#813)
         assert_eq!(
             run_t(Command::Identify, with_debug(hit(), LOG_FV)),
             vec![
-                "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | XG_Create:0,842,125",
+                "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | bH=1760 | XG_Create:0,842,125",
                 "VEIN MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
                 "VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
             ]
@@ -4228,7 +4243,7 @@ mod tests {
         assert_eq!(
             run_t(Command::Verify(15), with_debug(hit(), LOG_FV)),
             vec![
-                "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | XG_Create:0,842,125",
+                "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | bH=1760 | XG_Create:0,842,125",
                 "VEIN MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
                 "VEIN VERIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
             ]
@@ -4557,6 +4572,18 @@ mod tests {
         XG_Create:0,1126,124\nWriteEnroll:19,1,0\n";
 
     #[test]
+    fn caplog_keeps_the_lines_that_were_never_logged() {
+        let log = "UserId 19, Times 1\nRECV PACKET TIMEOUT:Len 1\n0-Gray:20\n[0]-Ir:99,40 Gray:21\nerror!#3\n\
+                   WaitFinger timeout:0,1\n0-Gray:61\n[0]-Ir:61,40 Gray:49\n++Expose: 1142\n[1]-Ir:99,40 Gray:59\nbL=2\n\
+                   bH=1760\nXG_Create:0,1046,127\nWriteEnroll:19,1,0\n";
+        assert_eq!(
+            enroll_capture_log_line(log, 19).unwrap(),
+            "VEIN CAPLOG RECV PACKET TIMEOUT:Len 1 | 0-Gray:20 | [0]-Ir:99,40 Gray:21 | error!#3 | WaitFinger timeout:0,1 | \
+             0-Gray:61 | [0]-Ir:61,40 Gray:49 | ++Expose: 1142 | [1]-Ir:99,40 Gray:59 | bL=2 | bH=1760 | XG_Create:0,1046,127"
+        );
+    }
+
+    #[test]
     fn caplog_keeps_the_expose_lines() {
         let log = "CONNECT[1]OK!\nUSER:10, th[77, 79, 82], U10, R0, MS:274\n0-Gray:36\n2-IrBright:74, 40\n\
                    [0]-Ir:74,40 Gray:44\n++Expose: 1172\n[1]-Ir:99,40 Gray:38\n++Expose: 1484\n[2]-Ir:99,40 Gray:62\n\
@@ -4648,7 +4675,7 @@ mod tests {
         assert_eq!(
             lines,
             vec![
-                "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | XG_Create:0,842,125",
+                "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | bH=1760 | XG_Create:0,842,125",
                 "VEIN MATCHLOG Match.User:15, 0 | 1:1->A:15, 7,57,67,78,68 | PS_Search OK:FV=15(15),FP=15 | USER:15, th[57, 67, 78], U15, R7, MS:221 | CONNECT[1]OK!",
                 "VEIN IDENTIFIED 15 SCORE=68 TH=67 VIA=FV THS=57,67,78 RULE=A FV=15 FP=15",
                 "VEIN RECORD 1 0 DEEDDEED",
@@ -4774,7 +4801,7 @@ mod tests {
     fn verify_capture_log_line_takes_the_capture_lines_before_the_last_match() {
         assert_eq!(
             verify_capture_log_line(BLOCK_FV).unwrap(),
-            "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | XG_Create:0,842,125"
+            "VEIN CAPLOG 0-Gray:127 | [0]-Ir:29,40 Gray:105 | bH=1760 | XG_Create:0,842,125"
         );
         // 前の照合の終わりから・重複を切った行から
         let two = format!("{BLOCK_FV}Set DuCheck:0\n0-Gray:61\nPS_GenChar OK\nPS_Search FAIL\n");
@@ -4782,7 +4809,7 @@ mod tests {
         // 照合の塊が無い・区切りが無い・撮影の行が無い
         assert_eq!(verify_capture_log_line("0-Gray:1\n"), None);
         assert_eq!(verify_capture_log_line("0-Gray:1\nPS_GenChar OK\n"), None);
-        assert_eq!(verify_capture_log_line("MS:1\nbH=1\nPS_GenChar OK\n"), None);
+        assert_eq!(verify_capture_log_line("MS:1\nposEnd:9\nPS_GenChar OK\n"), None);
     }
 
     #[test]
