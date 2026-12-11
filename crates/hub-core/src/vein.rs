@@ -4416,7 +4416,12 @@ mod tests {
     /// `slot` を渡して 1 つ処理する。途中経過を受けるクロージャは 1 つにまとめる
     /// (SYNC は途中経過を出さないので、呼び出しごとに書くと呼ばれない関数が残る)
     fn run_in(slot: &mut Option<TemplateAssembler>, cmd: Command, script: Vec<Option<Vec<u8>>>) -> Vec<String> {
-        super::run(cmd, slot, &mut FakePort::new(script), &Timeouts::DEFAULT, &mut |_| {})
+        run_on(slot, cmd, &mut FakePort::new(script))
+    }
+
+    /// [`run_in`] と同じだが、送った枠を後から見られるよう port を渡す
+    fn run_on(slot: &mut Option<TemplateAssembler>, cmd: Command, port: &mut FakePort) -> Vec<String> {
+        super::run(cmd, slot, port, &Timeouts::DEFAULT, &mut |_| {})
     }
 
     fn run_t(cmd: Command, script: Vec<Option<Vec<u8>>>) -> Vec<String> {
@@ -4579,7 +4584,7 @@ mod tests {
         assert_eq!(lines[1], "ERR VEIN NO_FINGER");
         // モジュールが居ない回は動作記録を読まない
         let mut port = FakePort::new(vec![None]);
-        let lines = super::run(Command::Enroll(19, 1), &mut None, &mut port, &Timeouts::DEFAULT, &mut |_| {});
+        let lines = run_on(&mut None, Command::Enroll(19, 1), &mut port);
         assert_eq!(lines, vec!["ERR VEIN NO_MODULE"]);
         assert_eq!(port.sent.len(), 1);
     }
