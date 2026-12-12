@@ -143,15 +143,12 @@ pub const ENROLL_TEMPLATES: u8 = 1;
 pub const ENROLL_TEMPLATES_PRODUCTION: u8 = 4;
 /// `VEIN ENROLL <id> <本数>` で選べる本数の上限 (この機種の 1 人あたりの枠。記録は本数によらず 8156 バイト)
 pub const ENROLL_TEMPLATES_MAX: u8 = 6;
-/// 撮像に失敗したときにモジュールが撮り直す回数 (`bData[10]`)。1 回の待ちは最大 5 秒なので、
-/// ホスト (alc-app `useVeinSerial` の `CAPTURE_TIMEOUT_MS` = 20 秒) に収まる回数にする
+/// ENROLL でモジュールに渡す撮り直しの回数 (`bData[10]`)。**端末は撮り直しを待たない** — 最初の撮り直しで
+/// 命令を失敗にし、モジュールの残りの応答は黙って読み捨てる ([`send_and_await_final`]。2026-12-13、Refs #390)。
+/// ここを 0 にすると読み捨てが短くなるはずだが、0 をモジュールが「撮り直さない」と読むか (既定値・引数の誤りと
+/// 読まないか) は実機で確かめていないので、本番で受け付けられている 2 のまま。本番 (2026-12-13) では 2 を渡しても
+/// 5 回撮り直したので、モジュールの上限としては当てにしない
 pub const ENROLL_RETRIES: u8 = 2;
-/// 本番の登録 (テンプレートを複数撮る) で、**1 回置くごとに**撮り直す回数 (`bData[10]`)。
-/// 1 枚撮れた「離して」で数え直す ([`send_and_await_final`])。[`ENROLL_RETRIES`] の 2 回で
-/// 4 回置く登録の全体を数えていたので、4 回のどこかで撮り直しが 3 回目に入ると登録ごと
-/// `RC=11` (静脈が写らない) で終わっていた (ippoan/alc-app#436)。照合・読み取りは 2 回のまま
-/// (撮り直しのたびに指を最長 15 秒待つので、増やすと待ちが長くなる)
-pub const ENROLL_PLACEMENT_RETRIES: u8 = 5;
 
 /// 試験用コマンド (`VEIN TEST …`) が使える ID の範囲。**1 は読み取りの作業用 ([`SCRATCH_ID`])
 /// で毎回消されるので使わない**
@@ -184,10 +181,10 @@ pub const XG_ERR_FAIL: u8 = 0x01;
 pub const XG_ERR_TIME_OUT: u8 = 0x0B;
 /// 照合の不一致 (`XG_ERR_VERIFY`、VERIFY の `bData[1]`)
 pub const XG_ERR_VERIFY: u8 = 0x0C;
-/// 登録中、撮れた指が前の撮像と違う。**終わりではない** — モジュールが撮り直す (§2.2.20 の例)
+/// 登録中、撮れた指が前の撮像と違う。モジュールは撮り直す (§2.2.20 の例) が、端末は待たずに失敗にする
 pub const XG_ERR_NO_SAME_FINGER: u8 = 0x09;
-/// 登録中、静脈が撮れなかった (置き方が浅い等)。**終わりではない** — モジュールが撮り直す
-/// (§2.2.20 の例: `bData[1]` が 0x11 / 0x09 のときは次の応答を待ち続ける。2026-10-07 実機で発生)
+/// 登録中、静脈が撮れなかった (置き方が浅い等)。モジュールは撮り直す (§2.2.20 の例: `bData[1]` が 0x11 / 0x09 の
+/// ときは次の応答が続く。2026-10-07 実機で発生) が、端末は待たずに失敗にする ([`send_and_await_final`])
 pub const XG_ERR_NO_VEIN: u8 = 0x11;
 /// 「指を置いて」の途中経過 (登録中に届く)
 pub const XG_INPUT_FINGER: u8 = 0x20;
@@ -308,8 +305,8 @@ pub enum Prompt {
     Place,
     /// 「指を離して」(`XG_RELEASE_FINGER`) = 撮れた
     Release,
-    /// 撮れなかった / 違う指だった (`01 11` / `01 09`)。モジュールが撮り直すので置き直してもらう。
-    /// 中身はそのエラーコード
+    /// 撮れなかった / 違う指だった (`01 11` / `01 09`)。その命令は失敗で終わる (撮り直しは待たない)。
+    /// 1 回の命令で多くて 1 回。中身はそのエラーコード
     Retry(u8),
     /// `VEIN ENROLL` で置き直してもらう。中身は何回目に置くか (撮影からの通し番号): 撮影の 2 枚目以降は
     /// モジュールが次の指を待ち始めたとき、撮影
@@ -525,7 +522,7 @@ pub fn connect(port: &mut dyn Port, t: &Timeouts) -> Result<(), VeinError> {
 
 /// ID `id` を空けてから 1 回だけ登録する (§2.2.15 → §2.2.20。接続済みであること)。
 /// 読み取り ([`capture`])・登録 ([`enroll`])・試験 ([`test_enroll`]) が共有する。送るバイトは ID だけが違う。
-/// 途中経過 (置いて / 離して / 撮り直し) は `on_prompt` へ渡す
+/// 途中経過 (置いて / 離して / 撮り直し) は `on_prompt` へ渡す。撮り直しは待たない ([`send_and_await_final`])
 fn enroll_id(
     port: &mut dyn Port,
     t: &Timeouts,
@@ -540,14 +537,12 @@ fn enroll_id(
     let mut req = [0u8; 12];
     req[..4].copy_from_slice(&id);
     req[5] = templates;
-    // 1 枚だけ撮る読み取り (作業用) は今までどおり。複数撮る本番の登録は 1 回置くごとに多めに
-    let retries = if templates > 1 { ENROLL_PLACEMENT_RETRIES } else { ENROLL_RETRIES };
-    req[10] = retries;
+    req[10] = ENROLL_RETRIES;
     // テンプレートを複数撮るとき、1 枚撮れる (「離して」) たびにモジュールは次の指を待ち直す
     // (`XG_INPUT_FINGER`)。その「置いて」を [`Prompt::Replace`] (n 回目に置く) に替えて、端末が
     // 「もう一度置いてください」を鳴らせるようにする。撮れた直後に決め打ちの間で鳴らすと早すぎる
     // ので、モジュールが次を待ち始めた合図に合わせる (仕様書 §2.2.20 の例は 0.2 秒後に鳴らしている)。
-    // 撮り直し (`Retry`) の後の「置いて」は同じ回の置き直しなので数えない
+    // 撮り直しの前の「離して」は send_and_await_final が渡さないので、ここに届く「離して」は撮れた回だけ
     let mut taken = 0u8;
     let mut released = false;
     let mut relay = |pr: Prompt| match pr {
@@ -562,7 +557,7 @@ fn enroll_id(
         }
         _ => on_prompt(pr),
     };
-    let p = send_and_await_final(port, t, CMD_ENROLL, &req, retries, &mut relay)?;
+    let p = send_and_await_final(port, t, CMD_ENROLL, &req, &mut relay)?;
     // 途中経過は send_and_await_final が読み切っているので、ここに届くのは成功か失敗だけ。
     // 失敗のコードは `01 xx` なら xx、知らない `bData[0]` ならその値 ([`enroll_reply`] と同じ)
     if p.data[0] == XG_ERR_SUCCESS {
@@ -576,46 +571,62 @@ fn enroll_id(
 }
 
 /// `cmd` を送り、途中経過 (置いて / 離して / 撮り直し) を `on_prompt` へ渡しながら
-/// 最終の応答を待つ。ENROLL と VERIFY が共有する。
+/// 最終の応答を待つ。ENROLL・VERIFY・READ_IMAGE が共有する。
 ///
 /// 返すのは途中経過でない最初の応答 (成功も失敗コードもそのまま。意味づけは呼び出し側)。
-/// 指が置かれず時間切れ (`01 0B`) は [`VeinError::NoFinger`]、1 回置く間の撮り直しが
-/// `max_retries` 回を超えたら [`VeinError::Rc`] (1 枚撮れた「離して」で数え直す)、
-/// 途中経過が [`MAX_PROMPTS`] を超えて続いたら [`VeinError::ReadFail`]
+/// 指が置かれず時間切れ (`01 0B`) は [`VeinError::NoFinger`]、途中経過が [`MAX_PROMPTS`] を超えて続いたら
+/// [`VeinError::ReadFail`]。
+///
+/// **撮り直しは待たない** (2026-12-13、Refs #390): 最初の撮り直し (`01 11` / `01 09`) でその命令は失敗。
+/// `Retry` を 1 回だけ渡し (端末が「配置を確認してください」等を 1 回鳴らす)、モジュールの残りの応答を
+/// 黙って読み切って ([`drain_quietly`]) から [`VeinError::Rc`] (そのコード) を返す。
+/// モジュールは撮り直しのたびに「離して」(`0x21`) を先に送る (本番: `0x21` の 1 ms 後に `0x11`) ので、
+/// 「離して」の直後を [`RELEASE_PEEK_MS`] だけ見て、撮り直しが続くならその「離して」は渡さない
+/// (撮れていないのに「離して」が鳴らないように)
 fn send_and_await_final(
     port: &mut dyn Port,
     t: &Timeouts,
     cmd: u8,
     req: &[u8],
-    max_retries: u8,
     on_prompt: &mut dyn FnMut(Prompt),
 ) -> Result<Packet, VeinError> {
     port.discard_input();
     if !port.send(&command(cmd, req)) {
         return Err(VeinError::ReadFail);
     }
-    let mut retries = 0u8;
+    // 「離して」の直後を覗いて読んだ応答 (次の周回で扱う)
+    let mut held: Option<Packet> = None;
     for _ in 0..=MAX_PROMPTS {
-        let p = recv_packet(port, t.finger_ms, t.idle_ms).map_err(|e| match e {
-            RecvError::Silent => VeinError::Timeout,
-            RecvError::Broken => VeinError::ReadFail,
-        })?;
+        let p = match held.take() {
+            Some(p) => p,
+            None => recv_packet(port, t.finger_ms, t.idle_ms).map_err(|e| match e {
+                RecvError::Silent => VeinError::Timeout,
+                RecvError::Broken => VeinError::ReadFail,
+            })?,
+        };
         if p.cmd != cmd {
             return Err(VeinError::ReadFail);
         }
         match enroll_reply(&p) {
             EnrollReply::Prompt(Prompt::Retry(code)) => {
-                // 撮り直しはモジュールが max_retries 回まで続ける。それを超えて届いたら終わり
-                retries += 1;
-                if retries > max_retries {
-                    return Err(VeinError::Rc(code));
-                }
+                // 撮り直さない: 案内を 1 回だけ渡し、モジュールが撮り直しをやめるまで黙って待つ
                 on_prompt(Prompt::Retry(code));
+                drain_quietly(port, t, cmd);
+                return Err(VeinError::Rc(code));
             }
             EnrollReply::Prompt(Prompt::Release) => {
-                // 1 枚撮れた: 次に置く回の撮り直しは数え直す
-                retries = 0;
-                on_prompt(Prompt::Release);
+                match recv_packet(port, RELEASE_PEEK_MS, t.idle_ms) {
+                    Ok(next) => {
+                        let retry_follows = next.cmd == cmd
+                            && matches!(enroll_reply(&next), EnrollReply::Prompt(Prompt::Retry(_)));
+                        if !retry_follows {
+                            on_prompt(Prompt::Release);
+                        }
+                        held = Some(next);
+                    }
+                    Err(RecvError::Silent) => on_prompt(Prompt::Release),
+                    Err(RecvError::Broken) => return Err(VeinError::ReadFail),
+                }
             }
             EnrollReply::Prompt(x) => on_prompt(x),
             EnrollReply::Failed(XG_ERR_TIME_OUT) => return Err(VeinError::NoFinger),
@@ -624,6 +635,24 @@ fn send_and_await_final(
     }
     // 途中経過が上限まで続いた = 応答の破損
     Err(VeinError::ReadFail)
+}
+
+/// 「離して」の直後に撮り直しが続くかを見る待ち (ミリ秒)。本番では `0x21` の 1 ms 後に `0x11` が
+/// 届いた (2026-12-13)。撮れた回で次の応答がすぐ来ないときは「離して」がこの分だけ遅れて鳴る
+pub const RELEASE_PEEK_MS: u32 = 200;
+
+/// 撮り直しで命令を打ち切った後、モジュールが撮り直しをやめるまで (最終の応答 = 成功・失敗・指の待ちの時間切れ
+/// `01 0B`) 応答を黙って読み捨てる。モジュールを止める命令は無く、残りの応答を次の命令に当てない
+/// (当たると `READ_FAIL` / `TIMEOUT` になる)。1 つの応答を待つ上限は指を待つ上限 (`t.finger_ms`) と同じ —
+/// モジュールは撮り直しのたびに指を待ち直し、指が離れれば待ちの時間切れ (実機で約 5 秒) で終わるので、
+/// それより長く黙っていたら終わったとみなす。応答の数は [`MAX_PROMPTS`] まで
+fn drain_quietly(port: &mut dyn Port, t: &Timeouts, cmd: u8) {
+    for _ in 0..=MAX_PROMPTS {
+        match recv_packet(port, t.finger_ms, t.idle_ms) {
+            Ok(p) if p.cmd == cmd && matches!(enroll_reply(&p), EnrollReply::Prompt(_)) => {}
+            _ => return,
+        }
+    }
 }
 
 /// 接続して作業用 ID に 1 回登録し、その登録データを読み出す
@@ -1001,7 +1030,7 @@ pub fn test_verify(
     on_prompt: &mut dyn FnMut(Prompt),
 ) -> Result<[u8; DATA_LEN], VeinError> {
     connect(port, t)?;
-    let p = send_and_await_final(port, t, CMD_VERIFY, &id.to_le_bytes(), ENROLL_RETRIES, on_prompt)?;
+    let p = send_and_await_final(port, t, CMD_VERIFY, &id.to_le_bytes(), on_prompt)?;
     if p.data[0] == XG_ERR_FAIL && p.data[1] == XG_ERR_NO_SUPPORT {
         return Err(VeinError::Unsupported);
     }
@@ -1176,7 +1205,7 @@ pub fn test_image(
     on_prompt: &mut dyn FnMut(Prompt),
 ) -> Result<(u16, u16, Vec<u8>), VeinError> {
     connect(port, t)?;
-    let p = send_and_await_final(port, t, CMD_READ_IMAGE, &[0u8; 6], ENROLL_RETRIES, on_prompt)?;
+    let p = send_and_await_final(port, t, CMD_READ_IMAGE, &[0u8; 6], on_prompt)?;
     match (p.data[0], p.data[1]) {
         (XG_ERR_SUCCESS, _) => {}
         (XG_ERR_FAIL, XG_ERR_NO_SUPPORT) => return Err(VeinError::Unsupported),
@@ -1356,7 +1385,7 @@ fn verify(
     id: u32,
     on_prompt: &mut dyn FnMut(Prompt),
 ) -> Result<Option<u32>, VeinError> {
-    let p = send_and_await_final(port, t, CMD_VERIFY, &id.to_le_bytes(), ENROLL_RETRIES, on_prompt)?;
+    let p = send_and_await_final(port, t, CMD_VERIFY, &id.to_le_bytes(), on_prompt)?;
     match (p.data[0], p.data[1]) {
         (XG_ERR_SUCCESS, _) => Ok(Some(u32::from_le_bytes([p.data[1], p.data[2], p.data[3], p.data[4]]))),
         (XG_ERR_FAIL, XG_ERR_VERIFY) => Ok(None),
@@ -2604,15 +2633,11 @@ mod tests {
         enrolled_n(ENROLL_TEMPLATES_PRODUCTION)
     }
 
-    /// 本数 `n` の登録の応答。2 枚目で 1 回撮り直しが入る
+    /// 本数 `n` の登録の応答 (撮り直し無し。1 枚ごとに 置いて → 離して)
     fn enrolled_n(n: u8) -> Option<Vec<u8>> {
         let mut v = Vec::new();
         for k in 0..n {
             v.extend(reply(CMD_ENROLL, &[XG_INPUT_FINGER, k]));
-            if k == 1 {
-                v.extend(reply(CMD_ENROLL, &[XG_ERR_FAIL, XG_ERR_NO_VEIN]));
-                v.extend(reply(CMD_ENROLL, &[XG_INPUT_FINGER, k]));
-            }
             v.extend(reply(CMD_ENROLL, &[XG_RELEASE_FINGER, k]));
         }
         v.extend(reply(CMD_ENROLL, &[XG_ERR_SUCCESS, n]));
@@ -3114,69 +3139,118 @@ mod tests {
         assert_eq!(run(&mut port), Err(VeinError::ReadFail));
     }
 
+    /// 撮り直し 1 回ぶんの応答 (本番 2026-12-13 の並び): 離して (0x21) → 撮れない (`01 code`) → 置いて (0x20)
+    fn retry_cycle(cmd: u8, code: u8) -> Vec<u8> {
+        let mut v = reply(cmd, &[XG_RELEASE_FINGER]);
+        v.extend(reply(cmd, &[XG_ERR_FAIL, code]));
+        v.extend(reply(cmd, &[XG_INPUT_FINGER]));
+        v
+    }
+
     #[test]
-    fn capture_retries_after_no_vein() {
-        // 置く → 撮れない (01 11) → 置き直す → 離して → 完了
+    fn capture_fails_on_the_first_retry_and_drains_the_rest() {
+        // 置く → 撮れない (01 11) → (モジュールは撮り直すが待たない) 置いて → 離して → 完了 は黙って読み捨てる
         let mut e = reply(CMD_ENROLL, &[XG_INPUT_FINGER]);
         e.extend(reply(CMD_ENROLL, &[XG_ERR_FAIL, XG_ERR_NO_VEIN]));
         e.extend(reply(CMD_ENROLL, &[XG_INPUT_FINGER]));
         e.extend(reply(CMD_ENROLL, &[XG_RELEASE_FINGER]));
         e.extend(reply(CMD_ENROLL, &[XG_ERR_SUCCESS, 1]));
-        let data = vec![0xDE, 0xED, 1, 2];
-        let mut port = FakePort::new(vec![connected(), cleared(), Some(e), size(4), Some(chunk(&data)), cleared()]);
+        let mut port = FakePort::new(vec![connected(), cleared(), Some(e)]);
         let mut prompts = Vec::new();
-        assert_eq!(capture(&mut port, &Timeouts::DEFAULT, &mut |p| prompts.push(p)), Ok(data));
-        assert_eq!(
-            prompts,
-            vec![Prompt::Place, Prompt::Retry(XG_ERR_NO_VEIN), Prompt::Place, Prompt::Release]
-        );
+        let got = capture(&mut port, &Timeouts::DEFAULT, &mut |p| prompts.push(p));
+        assert_eq!(got, Err(VeinError::Rc(XG_ERR_NO_VEIN)));
+        assert_eq!(prompts, vec![Prompt::Place, Prompt::Retry(XG_ERR_NO_VEIN)]);
+        // 残りの応答は読み切った (次の命令に当たらない)。読み出しには進まない
+        assert!(port.rx.is_empty());
+        assert_eq!(port.sent.len(), 3);
     }
 
     #[test]
-    fn production_enroll_counts_retries_per_placement() {
-        // 1 枚目で上限ちょうどの撮り直し → 撮れる (離して) → 2 枚目でも上限ちょうど → 撮れる → 完了。
-        // 全体で数えていたら 2 枚目の途中で RC になっていた。1 枚目と 2 枚目の間の「置いて」は置き直しの案内
-        let mut e = Vec::new();
-        for _ in 0..2 {
-            for _ in 0..ENROLL_PLACEMENT_RETRIES {
-                e.extend(reply(CMD_ENROLL, &[XG_ERR_FAIL, XG_ERR_NO_VEIN]));
-            }
-            e.extend(reply(CMD_ENROLL, &[XG_RELEASE_FINGER]));
+    fn one_template_enroll_stops_at_the_first_retry_of_the_production_sequence() {
+        // 2026-12-13 07:32 本番の並び: 置いて → (離して → 01 11 → 置いて) が 3 回 → 指の待ちの時間切れ (01 0B)。
+        // 最初の撮り直しで失敗 (RC=11)。鳴るのは撮り直しの案内 1 回だけ — 撮り直しの前の「離して」と、
+        // 撮り直しの後の「置いて」(もう一度置いて) は渡さない
+        let mut e = reply(CMD_ENROLL, &[XG_INPUT_FINGER]);
+        for _ in 0..3 {
+            e.extend(retry_cycle(CMD_ENROLL, XG_ERR_NO_VEIN));
         }
+        e.extend(reply(CMD_ENROLL, &[XG_ERR_FAIL, XG_ERR_TIME_OUT]));
+        let mut port = FakePort::new(vec![connected(), cleared(), Some(e)]);
+        let mut prompts = Vec::new();
+        let got = enroll(&mut port, &Timeouts::DEFAULT, 17, 1, &mut |p| prompts.push(p));
+        assert_eq!(got, Err(VeinError::Rc(XG_ERR_NO_VEIN)));
+        assert_eq!(err_line(got.unwrap_err()), "ERR VEIN RC=11");
+        assert_eq!(prompts, vec![Prompt::Place, Prompt::Retry(XG_ERR_NO_VEIN)]);
+        assert!(port.rx.is_empty());
+        // 接続 → 削除 → 登録。読み出しも、撮り直しの後の削除もしない
+        assert_eq!(port.sent.len(), 3);
+        assert_eq!(port.sent[2][6 + 10], ENROLL_RETRIES);
+    }
+
+    #[test]
+    fn production_enroll_also_stops_at_the_first_retry() {
+        // 2 枚以上の登録も撮り直さない。1 枚目が撮れた後の「離して」と 2 枚目の「もう一度置いて」は今までどおり。
+        // 2 枚目の撮り直しの「離して」は渡さない
+        let mut e = reply(CMD_ENROLL, &[XG_INPUT_FINGER]);
+        e.extend(reply(CMD_ENROLL, &[XG_RELEASE_FINGER]));
+        e.extend(reply(CMD_ENROLL, &[XG_INPUT_FINGER]));
+        e.extend(retry_cycle(CMD_ENROLL, XG_ERR_NO_SAME_FINGER));
+        e.extend(reply(CMD_ENROLL, &[XG_RELEASE_FINGER]));
         e.extend(reply(CMD_ENROLL, &[XG_ERR_SUCCESS, 2]));
         let mut port = FakePort::new(vec![cleared(), Some(e)]);
-        let mut retries = 0;
-        let got = enroll_id(&mut port, &Timeouts::DEFAULT, 10, 2, &mut |p| {
-            if matches!(p, Prompt::Retry(_)) {
-                retries += 1;
-            }
-        });
-        assert_eq!(got, Ok(()));
-        assert_eq!(retries, 2 * usize::from(ENROLL_PLACEMENT_RETRIES));
-        // 本番の登録は bData[10] に 1 回置くごとの回数を渡す
-        assert_eq!(port.sent[1][6 + 10], ENROLL_PLACEMENT_RETRIES);
-    }
-
-    #[test]
-    fn production_enroll_gives_up_when_one_placement_exceeds_the_retries() {
-        let e: Vec<u8> = (0..=ENROLL_PLACEMENT_RETRIES)
-            .flat_map(|_| reply(CMD_ENROLL, &[XG_ERR_FAIL, XG_ERR_NO_VEIN]))
-            .collect();
-        let mut port = FakePort::new(vec![cleared(), Some(e)]);
-        let got = enroll_id(&mut port, &Timeouts::DEFAULT, 10, 2, &mut |_| {});
-        assert_eq!(got, Err(VeinError::Rc(XG_ERR_NO_VEIN)));
-    }
-
-    #[test]
-    fn capture_gives_up_after_too_many_retries() {
-        let e: Vec<u8> = (0..=ENROLL_RETRIES)
-            .flat_map(|_| reply(CMD_ENROLL, &[XG_ERR_FAIL, XG_ERR_NO_SAME_FINGER]))
-            .collect();
-        let mut port = FakePort::new(vec![connected(), cleared(), Some(e)]);
-        let mut n = 0;
-        let got = capture(&mut port, &Timeouts::DEFAULT, &mut |_| n += 1);
+        let mut prompts = Vec::new();
+        let got = enroll_id(&mut port, &Timeouts::DEFAULT, 10, 2, &mut |p| prompts.push(p));
         assert_eq!(got, Err(VeinError::Rc(XG_ERR_NO_SAME_FINGER)));
-        assert_eq!(n, usize::from(ENROLL_RETRIES));
+        assert_eq!(
+            prompts,
+            vec![Prompt::Place, Prompt::Release, Prompt::Replace(2), Prompt::Retry(XG_ERR_NO_SAME_FINGER)]
+        );
+        assert!(port.rx.is_empty());
+        assert_eq!(port.sent[1][6 + 10], ENROLL_RETRIES);
+    }
+
+    #[test]
+    fn release_without_a_following_reply_is_passed_on() {
+        // 「離して」の後が静か: 「離して」は渡す (撮れた)。その後の待ちは今までどおり時間切れ
+        let mut prompts = Vec::new();
+        let mut push = |p| prompts.push(p);
+        let mut port = FakePort::new(vec![cleared(), Some(reply(CMD_ENROLL, &[XG_RELEASE_FINGER]))]);
+        let got = enroll_id(&mut port, &Timeouts::DEFAULT, 10, 1, &mut push);
+        assert_eq!(got, Err(VeinError::Timeout));
+        // 「離して」の後が壊れている (何も渡さない)
+        let mut e = reply(CMD_ENROLL, &[XG_RELEASE_FINGER]);
+        e.extend(&PREFIX);
+        let mut port = FakePort::new(vec![cleared(), Some(e)]);
+        let got = enroll_id(&mut port, &Timeouts::DEFAULT, 10, 1, &mut push);
+        assert_eq!(got, Err(VeinError::ReadFail));
+        assert_eq!(prompts, vec![Prompt::Release]);
+        // 「離して」の後が別の命令の応答なら撮り直しではない (「離して」は渡し、その応答で失敗)
+        let mut e = reply(CMD_ENROLL, &[XG_RELEASE_FINGER]);
+        e.extend(reply(CMD_VERIFY, &[XG_ERR_FAIL, XG_ERR_NO_VEIN]));
+        let mut port = FakePort::new(vec![cleared(), Some(e)]);
+        let mut prompts = Vec::new();
+        let got = enroll_id(&mut port, &Timeouts::DEFAULT, 10, 1, &mut |p| prompts.push(p));
+        assert_eq!(got, Err(VeinError::ReadFail));
+        assert_eq!(prompts, vec![Prompt::Release]);
+    }
+
+    #[test]
+    fn draining_after_a_retry_ends_on_silence_garbage_or_the_prompt_limit() {
+        // 撮り直しの後に何も来ない・別の命令の応答・途中経過が上限まで続く — どれも撮り直しのコードで終わる
+        let only_retry = reply(CMD_ENROLL, &[XG_ERR_FAIL, XG_ERR_NO_SAME_FINGER]);
+        let mut other = only_retry.clone();
+        other.extend(reply(CMD_VERIFY, &[XG_INPUT_FINGER]));
+        let mut endless = only_retry.clone();
+        for _ in 0..=MAX_PROMPTS {
+            endless.extend(reply(CMD_ENROLL, &[XG_INPUT_FINGER]));
+        }
+        for e in [only_retry, other, endless] {
+            let mut port = FakePort::new(vec![connected(), cleared(), Some(e)]);
+            let mut n = 0;
+            let got = capture(&mut port, &Timeouts::DEFAULT, &mut |_| n += 1);
+            assert_eq!(got, Err(VeinError::Rc(XG_ERR_NO_SAME_FINGER)));
+            assert_eq!(n, 1);
+        }
     }
 
     #[test]
@@ -3351,11 +3425,11 @@ mod tests {
         let fail = Some(reply(CMD_VERIFY, &[XG_ERR_FAIL, 0x08]));
         let (r, _, _) = run_test_verify(vec![connected(), fail], 2);
         assert_eq!(r.unwrap()[..2], [XG_ERR_FAIL, 0x08]);
-        // 撮り直しの途中経過(01 11)はモジュールが続ける
-        let mut v = reply(CMD_VERIFY, &[XG_ERR_FAIL, XG_ERR_NO_VEIN]);
+        // 撮り直し (01 11) は待たない: 照合も最初の撮り直しで失敗 (RC=11)。モジュールの残りは読み捨てる
+        let mut v = retry_cycle(CMD_VERIFY, XG_ERR_NO_VEIN);
         v.extend(reply(CMD_VERIFY, &[XG_ERR_SUCCESS]));
         let (r, _, prompts) = run_test_verify(vec![connected(), Some(v)], 2);
-        assert!(r.is_ok());
+        assert_eq!(r, Err(VeinError::Rc(XG_ERR_NO_VEIN)));
         assert_eq!(prompts, vec![Prompt::Retry(XG_ERR_NO_VEIN)]);
     }
 
@@ -3895,25 +3969,20 @@ mod tests {
         }
         let (r, port, prompts) = run_enroll(script, 17);
         assert_eq!(r, Ok(data));
-        // 撮影: 2 枚目以降の「置いて」は置き直し (2, 3, …)。撮り直しの後の「置いて」は同じ回なのでそのまま。
-        // 登録の後の確認の照合はしない
+        // 撮影: 2 枚目以降の「置いて」は置き直し (2, 3, …)。登録の後の確認の照合はしない
         let n = ENROLL_TEMPLATES_PRODUCTION;
         let mut want = vec![Prompt::Place, Prompt::Release];
         for k in 2..=n {
-            want.push(Prompt::Replace(k));
-            if k == 2 {
-                want.extend([Prompt::Retry(XG_ERR_NO_VEIN), Prompt::Place]);
-            }
-            want.push(Prompt::Release);
+            want.extend([Prompt::Replace(k), Prompt::Release]);
         }
         assert_eq!(prompts, want);
         assert_eq!(ENROLL_PLACEMENTS, n);
         // 接続 → 削除 → 登録 → READ_ENROLL → READ_DATA ×3。最後の削除はしない
         assert_eq!(port.sent.len(), 7);
         assert_eq!(&port.sent[2][3..10], &[CMD_ENROLL, 0, 12, 17, 0, 0, 0]);
-        // 本番の登録はテンプレート ENROLL_TEMPLATES_PRODUCTION 本 (bData[5])、撮り直しは 1 回置くごとに ENROLL_PLACEMENT_RETRIES (bData[10])
+        // 本番の登録はテンプレート ENROLL_TEMPLATES_PRODUCTION 本 (bData[5])、モジュールに渡す撮り直しは ENROLL_RETRIES (bData[10])
         assert_eq!(port.sent[2][6 + 5], ENROLL_TEMPLATES_PRODUCTION);
-        assert_eq!(port.sent[2][6 + 10], ENROLL_PLACEMENT_RETRIES);
+        assert_eq!(port.sent[2][6 + 10], ENROLL_RETRIES);
         assert_eq!(&port.sent[3][3..10], &[CMD_READ_ENROLL, 0, 4, 17, 0, 0, 0]);
         assert_eq!(port.pauses, Vec::<u32>::new());
     }
