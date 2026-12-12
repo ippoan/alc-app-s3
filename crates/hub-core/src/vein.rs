@@ -1746,8 +1746,18 @@ fn via_of(line: &str, id: u32) -> Option<MatchVia> {
     }
 }
 
-/// 記録の中で照合 1 回ぶんの塊が始まる行 (撮影した特徴量を作った行)。この行より後が最後の照合
+/// 記録の中で照合 1 回ぶんの塊が始まる行 (撮影した特徴量を作った行)。この行より後が最後の照合。
+/// 撮影が失敗して `PS_GenChar OK` が書かれなかった回は前の塊を拾わない (#390、2026-12-12 測定台)
 const MATCH_BLOCK_START: &str = "PS_GenChar OK";
+/// 撮影 1 回の最初の行。照合の区切り ([`MATCH_BLOCK_START`]) がこれより前なら、その照合は特徴量を作れていない
+const CAPTURE_START: &str = "0-Gray:";
+
+/// 最後の照合の塊の始まり (最後の [`MATCH_BLOCK_START`] の行の index)。区切りが無い、またはその後に撮影
+/// ([`CAPTURE_START`]) がある (後の撮影が失敗して新しい塊が無い) なら `None`
+fn match_block_start(all: &[&str]) -> Option<usize> {
+    let start = all.iter().rposition(|l| l.contains(MATCH_BLOCK_START))?;
+    (!all[start + 1..].iter().any(|l| l.contains(CAPTURE_START))).then_some(start)
+}
 
 /// モジュールの動作記録 (文字) から、当たった ID `id` の**最後の**照合の点数を読む。
 ///
@@ -1816,10 +1826,11 @@ fn candidate_of(line: &str) -> Option<MissBest> {
     Some(MissBest { id, score, th })
 }
 
-/// 最後の照合の塊 (最後の `PS_GenChar OK` の行より後) の行。塊が無ければ `None`
+/// 最後の照合の塊 (最後の `PS_GenChar OK` の行より後) の行。塊が無ければ `None`。
+/// 撮影が失敗して `PS_GenChar OK` が書かれなかった回は前の塊を拾わない (#390、2026-12-12 測定台)
 fn last_match_block(text: &str) -> Option<Vec<&str>> {
     let all: Vec<&str> = text.split(['\n', '\r', '\0']).collect();
-    let start = all.iter().rposition(|l| l.contains(MATCH_BLOCK_START))?;
+    let start = match_block_start(&all)?;
     Some(all[start + 1..].iter().copied().filter(|l| !l.trim().is_empty()).collect())
 }
 
@@ -1887,10 +1898,16 @@ const VERIFY_CAPTURE_STARTS: [&str; 4] = ["CONNECT[", "Set DuCheck", "USER:", "M
 
 /// `VEIN CAPLOG …` の照合版: 最後の照合の塊 ([`MATCH_BLOCK_START`]) の直前にある、その照合の撮影の行。
 /// 撮影の行の始まりは、その前の区切り ([`VERIFY_CAPTURE_STARTS`]) の次の行から。区切りが無ければ `None`
-/// (前の回の行を混ぜないため)
+/// (前の回の行を混ぜないため)。
+/// 撮影が失敗して `PS_GenChar OK` が書かれなかった回は前の塊を拾わず、失敗した撮影 (最後の区切りの後の最初の
+/// [`CAPTURE_START`] から末尾まで) を出す (#390、2026-12-12 測定台)
 pub fn verify_capture_log_line(text: &str) -> Option<String> {
     let all: Vec<&str> = text.split(['\n', '\r', '\0']).collect();
-    let end = all.iter().rposition(|l| l.contains(MATCH_BLOCK_START))?;
+    let Some(end) = match_block_start(&all) else {
+        let last = all.iter().rposition(|l| l.contains(MATCH_BLOCK_START))?;
+        let first = last + all[last..].iter().position(|l| l.contains(CAPTURE_START))?;
+        return caplog_of(&all[first..]);
+    };
     let start = all[..end].iter().rposition(|l| VERIFY_CAPTURE_STARTS.iter().any(|m| l.contains(m)))?;
     caplog_of(&all[start + 1..end])
 }
@@ -4795,6 +4812,62 @@ mod tests {
         let mut lines = Vec::new();
         run_each(Command::SyncInfo, &mut None, &mut FakePort::new(vec![None]), &Timeouts::DEFAULT, &mut quiet, &mut |l| lines.push(l));
         assert_eq!(lines, vec!["ERR VEIN NO_MODULE"]);
+    }
+
+    /// 2026-12-12 測定台の実記録: 前の照合の塊 → 書き戻しの失敗 → 暗い撮影の失敗 (`PS_GenChar OK` を書かず、
+    /// 指紋互換の `PS_Search OK:FP=10` だけ)。#390
+    const LOG_FAILED_CAPTURE: &str = concat!(
+        "XG_Create:0,1189,126\r\n",
+        "PS_GenChar OK:176\r\n",
+        "posEnd:9\r\n",
+        "1:N->A:10, 0,77,64,79,61,2\r\n",
+        "Ident3:189\r\n",
+        "time: 2,6,6\r\n",
+        "1-NO:2\r\n",
+        "PS_Search OK:FV=10(10),FP=10\r\n",
+        "USER:10, th[77, 64, 79], U10, R0, MS:239\r\n",
+        "CONNECT[1]OK!\r\n",
+        "U:10,16252 Size 16220, Encode 1, 0x2000E188\r\n",
+        "AES:checksum 0x21C6, 0x1F68\r\n",
+        "ret = 3\r\n",
+        "CONNECT[1]OK!\r\n",
+        "CONNECT[1]OK!\r\n",
+        "0-Gray:167\r\n",
+        "2-IrBright:26, 40\r\n",
+        "[0]-Ir:26,40 Gray:10\r\n",
+        "[1]-Ir:55,40 Gray:15\r\n",
+        "++Expose: 1090\r\n",
+        "[2]-Ir:99,40 Gray:11\r\n",
+        "++Expose: 1564\r\n",
+        "[3]-Ir:99,40 Gray:11\r\n",
+        "error!#3\r\n",
+        "PS_Search OK:FP=10\r\n",
+        "CONNECT[1]OK!\r\n",
+    );
+
+    #[test]
+    fn a_failed_capture_after_the_last_match_does_not_reuse_the_previous_block() {
+        assert_eq!(parse_match_log(LOG_FAILED_CAPTURE, 10), None);
+        assert_eq!(parse_miss_log(LOG_FAILED_CAPTURE), None);
+        assert_eq!(match_log_line(LOG_FAILED_CAPTURE), None);
+        assert_eq!(
+            verify_capture_log_line(LOG_FAILED_CAPTURE).unwrap(),
+            "VEIN CAPLOG 0-Gray:167 | 2-IrBright:26, 40 | [0]-Ir:26,40 Gray:10 | [1]-Ir:55,40 Gray:15 | ++Expose: 1090 | [2]-Ir:99,40 Gray:11 | ++Expose: 1564 | [3]-Ir:99,40 Gray:11 | error!#3"
+        );
+    }
+
+    #[test]
+    fn the_previous_match_is_still_read_when_the_log_ends_with_it() {
+        let before = &LOG_FAILED_CAPTURE[..LOG_FAILED_CAPTURE.find("0-Gray:167").unwrap()];
+        let m = parse_match_log(before, 10).unwrap();
+        assert_eq!(m.score, 61);
+        assert_eq!(m.th, [77, 64, 79]);
+    }
+
+    #[test]
+    fn the_failed_capture_caplog_starts_at_its_first_capture_line() {
+        let log = "PS_GenChar OK\nUSER:1, th[1, 2, 3]\n0-Gray:20\nerror!#3\n0-Gray:61\nerror!#3\n";
+        assert_eq!(verify_capture_log_line(log).unwrap(), "VEIN CAPLOG 0-Gray:20 | error!#3 | 0-Gray:61 | error!#3");
     }
 
     #[test]
