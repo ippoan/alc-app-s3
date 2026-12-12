@@ -1861,6 +1861,32 @@ pub fn match_log_line(text: &str) -> Option<String> {
     Some(format!("VEIN MATCHLOG {body}"))
 }
 
+/// `VEIN WRITELOG <id> <書き込みの塊の行を ` | ` でつないだもの>`: 書き込みの後の動作記録の塊。モジュールが断った理由
+/// (`AES:checksum` / `ret = 3`) は動作記録にしか出ないので、端末のログに残すため (#390、2026-12-12 測定台)。
+/// 塊は最後の `U:<id>,` の行から末尾まで (`CONNECT[` の行と空行は除く)。表示できる ASCII だけ、
+/// [`MATCH_LOG_LINE_MAX`] で切る (先頭を残す)。`U:<id>,` の行が無ければ `None`。
+/// 行頭を `VEIN SYNC` にしない (alc-app は `VEIN SYNC WRITTEN <id> ` の前方一致で応答を待つ)。本文に `ERR VEIN` が
+/// 入ると alc-app の arbiter (`useSerialArbiter.ts` の `indexOf(errPrefix)`) が失敗と読む (動作記録の実物には出ない)
+pub fn write_log_line(id: u32, text: &str) -> Option<String> {
+    let all: Vec<&str> = text.split(['\n', '\r', '\0']).collect();
+    let mark = format!("U:{id},");
+    let start = all.iter().rposition(|l| l.trim().starts_with(&mark))?;
+    let body = log_body(all[start..].iter().copied().filter(|l| !l.contains("CONNECT[")));
+    Some(format!("VEIN WRITELOG {id} {}", body.chars().take(MATCH_LOG_LINE_MAX).collect::<String>()))
+}
+
+/// 行を trim して空行を除き、` | ` でつなぎ、表示できる ASCII だけにしたもの (長さは切らない)
+fn log_body<'a>(lines: impl Iterator<Item = &'a str>) -> String {
+    lines
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
+        .chars()
+        .filter(|c| c.is_ascii_graphic() || *c == ' ')
+        .collect()
+}
+
 /// `VEIN IDENTIFY KEEP` が始まった印 (重複登録の検査を切った行。元から切れていれば作業用 ID を撮り始めた行)
 const KEEP_BLOCK_STARTS: [&str; 2] = ["Set DuCheck:0", "UserId 1,"];
 /// [`capture_log_line`] に残す行 (撮影 1 枚ごとの明るさ・赤外・露出・指の検知・特徴量の作成)。
@@ -1947,15 +1973,7 @@ fn caplog_of(lines: &[&str]) -> Option<String> {
 
 /// 撮影の行 ([`CAPTURE_LOG_KEYS`]) だけを ` | ` でつなぎ、表示できる ASCII だけにしたもの (長さは切らない)
 fn caplog_body(lines: &[&str]) -> Option<String> {
-    let body: String = lines
-        .iter()
-        .map(|l| l.trim())
-        .filter(|l| CAPTURE_LOG_KEYS.iter().any(|k| l.contains(k)))
-        .collect::<Vec<_>>()
-        .join(" | ")
-        .chars()
-        .filter(|c| c.is_ascii_graphic() || *c == ' ')
-        .collect();
+    let body = log_body(lines.iter().copied().filter(|l| CAPTURE_LOG_KEYS.iter().any(|k| l.contains(k))));
     (!body.is_empty()).then_some(body)
 }
 
@@ -2046,12 +2064,24 @@ pub fn identify_line(hit: Option<u32>, score: Option<MatchScore>) -> String {
 /// 戻り値は応答の 1 行: 塊なら `VEIN SYNC WRITE <id> <次の offset>`、END なら
 /// `VEIN SYNC WRITTEN <id> <バイト数>` (`STUDY` の有無で行は変わらない)。
 /// `STUDY` の塊は覚え込みごとの記録として組み立て、上限・下限だけが変わる ([`TemplateAssembler`])。
-/// 途中で `STUDY` の有無が変わったら WRITE_SEQ。**data を行にもログにも出さない**
+/// 途中で `STUDY` の有無が変わったら WRITE_SEQ。**data を行にもログにも出さない**。
+/// [`run`] は END の後に動作記録を読み、結果の行の前に [`write_log_line`] を出す ([`sync_write_lines`])
 pub fn sync_write(
     slot: &mut Option<TemplateAssembler>,
     port: &mut dyn Port,
     t: &Timeouts,
     cmd: WriteCommand,
+) -> Result<String, VeinError> {
+    sync_write_to(slot, port, t, cmd, &mut None)
+}
+
+/// [`sync_write`] の本体。END でモジュールへの書き込み (WRITE_ENROLL) まで進んだら `wrote` に ID を入れる
+fn sync_write_to(
+    slot: &mut Option<TemplateAssembler>,
+    port: &mut dyn Port,
+    t: &Timeouts,
+    cmd: WriteCommand,
+    wrote: &mut Option<u32>,
 ) -> Result<String, VeinError> {
     match cmd {
         WriteCommand::Chunk { id, offset, data, study } => {
@@ -2072,10 +2102,25 @@ pub fn sync_write(
                 return Err(VeinError::WriteTooSmall);
             }
             connect(port, t)?;
+            *wrote = Some(id);
             write_enroll(port, t, id, &asm.buf)?;
             Ok(format!("VEIN SYNC WRITTEN {id} {}", asm.buf.len()))
         }
     }
+}
+
+/// [`sync_write`] の応答の行。END でモジュールに書いた回は、成功しても断られても (`READ_FAIL` / `RC=…`)
+/// 動作記録を読み、書き込みの塊 ([`write_log_line`]) を結果の行の前に出す。書いていない回 (塊・順序や大きさの
+/// 誤り・接続の失敗) と、応答を読み終えた保証の無い回 (無い・時間切れ) は読まない。読めなければ結果の行だけ
+fn sync_write_lines(slot: &mut Option<TemplateAssembler>, port: &mut dyn Port, t: &Timeouts, cmd: WriteCommand) -> Vec<String> {
+    let mut wrote = None;
+    let got = sync_write_to(slot, port, t, cmd, &mut wrote);
+    let mut lines = Vec::new();
+    if let Some(id) = wrote.filter(|_| !matches!(got, Err(VeinError::NoModule | VeinError::Timeout))) {
+        lines.extend(read_match_log(port, t).and_then(|log| write_log_line(id, &log)));
+    }
+    lines.push(got.unwrap_or_else(err_line));
+    lines
 }
 
 /// 本番の口を 1 つ処理し、ホストへ出す行を返す (失敗は `ERR VEIN <reason>` の 1 行)。
@@ -2131,7 +2176,7 @@ pub fn run(
             }
             caplog.into_iter().chain(lines).collect()
         }),
-        Command::SyncWrite(w) => sync_write(slot, port, t, w).map(|line| vec![line]),
+        Command::SyncWrite(w) => Ok(sync_write_lines(slot, port, t, w)),
         Command::SyncClear(id) => clear(port, t, id).map(|()| vec![format!("VEIN SYNC CLEARED {id}")]),
         Command::SyncInfo => test_capacity(port, t).map(|(users, max)| vec![sync_info_line(users, max)]),
         Command::SyncReadStudy(id) => sync_read_study(port, t, id),
@@ -5089,6 +5134,124 @@ mod tests {
         let mut port = FailAt(FakePort::new(vec![connected(), write_ready()]), 3);
         assert_eq!(write_t(&mut slot, &mut port, end_cmd(5)), Err(VeinError::ReadFail));
         assert_eq!(port.0.sent.len(), 5);
+    }
+
+    /// 書き込みの後の動作記録の塊 (測定台 2026-12-12 の実物。各行の間に `CONNECT[1]OK!` と空行が混ざる)
+    const WRITE_OK_MODE0: [&str; 4] = ["U:99,16240 EXOFFSET CHANGE:3, 2, 189", "pUpdateData: 6 6", "WriteEnroll:98,6,6", "ret = 0"];
+    const WRITE_OK_MODE1: [&str; 4] = ["U:99,8156 Size 8124, Encode 1, 0x2000C1E0", "pUpdateData: 0 6", "WriteEnroll:98,6,0", "ret = 0"];
+    const WRITE_REFUSED: [&str; 10] = [
+        "U:99,16252 Size 16220, Encode 1, 0x2000E188",
+        "AES:checksum 0x21C6, 0x1F68",
+        "ret = 3",
+        "Encode 1, CheckSum 165, 131, size 16220",
+        "Size 16220, Encode 1, 0x2000E188",
+        "AES:checksum 0x21C6, 0x1F68",
+        "ret = 3",
+        "Encode 1, CheckSum 165, 131, size 16220",
+        "Size 16220, Encode 1, 0x2000E188",
+        "AES:checksum 0x21C6, 0x1F68",
+    ];
+
+    /// 実物の行を `CONNECT[1]OK!` と空行を挟んでつなぐ (`\0` も混ぜる)
+    fn device_log(lines: &[&str]) -> String {
+        lines.iter().map(|l| format!("CONNECT[1]OK!\r\n\r\n{l}\r\n\0")).collect()
+    }
+
+    #[test]
+    fn write_log_line_joins_the_last_write_block() {
+        for block in [&WRITE_OK_MODE0[..], &WRITE_OK_MODE1[..]] {
+            assert_eq!(write_log_line(99, &device_log(block)), Some(format!("VEIN WRITELOG 99 {}", block.join(" | "))));
+        }
+        // 断られた回 (3 回試して ret = 3) も 400 文字に収まり、全行が出る
+        let mut refused = WRITE_REFUSED.to_vec();
+        refused.push("ret = 3");
+        let line = write_log_line(99, &device_log(&refused)).unwrap();
+        assert_eq!(line, format!("VEIN WRITELOG 99 {}", refused.join(" | ")));
+        assert!(line.starts_with(
+            "VEIN WRITELOG 99 U:99,16252 Size 16220, Encode 1, 0x2000E188 | AES:checksum 0x21C6, 0x1F68 | ret = 3 | "
+        ));
+        // 長ければ先頭を残して切る
+        let mut long = refused.clone();
+        long.extend(&WRITE_REFUSED[1..]);
+        let body = long.join(" | ");
+        assert!(body.len() > MATCH_LOG_LINE_MAX);
+        assert_eq!(write_log_line(99, &device_log(&long)), Some(format!("VEIN WRITELOG 99 {}", &body[..MATCH_LOG_LINE_MAX])));
+        // 前の書き込み (別の ID・同じ ID) と照合の行が前にあっても、最後の `U:<id>,` から切る
+        let mut before = vec!["U:98,8156 Size 8124", "ret = 0", "PS_GenChar OK", "1:1->A:15, 7,1,2,3,66", "U:99,1 old", "ret = 3"];
+        before.extend(WRITE_OK_MODE1);
+        assert_eq!(write_log_line(99, &device_log(&before)), Some(format!("VEIN WRITELOG 99 {}", WRITE_OK_MODE1.join(" | "))));
+        // `U:<id>,` が無い・別の ID しか無い・前方一致でない
+        assert_eq!(write_log_line(99, ""), None);
+        assert_eq!(write_log_line(99, &device_log(&["PS_GenChar OK", "ret = 0"])), None);
+        assert_eq!(write_log_line(99, &device_log(&["U:98,8156 Size 8124", "ret = 0"])), None);
+        assert_eq!(write_log_line(9, &device_log(&WRITE_OK_MODE1)), None);
+        assert_eq!(write_log_line(99, "xU:99,1\n"), None);
+        // 表示できない文字は落とす
+        assert_eq!(write_log_line(5, "U:5,4 \u{1}\u{e9}ok\t\nret = 0\n"), Some("VEIN WRITELOG 5 U:5,4 ok | ret = 0".into()));
+    }
+
+    /// END で書いた後の台本 (`tail` は WRITE_DATA の応答の後)
+    fn write_end_on(tail: Vec<Option<Vec<u8>>>) -> (Vec<String>, Vec<u8>) {
+        let mut slot = assembled(99, &TEMPLATE_MAGIC);
+        let mut script = vec![connected(), write_ready()];
+        script.extend(tail);
+        let mut port = FakePort::new(script);
+        let lines = run_on(&mut slot, Command::SyncWrite(end_cmd(99)), &mut port);
+        (lines, port.sent.iter().map(|p| p[3]).collect())
+    }
+
+    #[test]
+    fn sync_write_end_prints_the_write_block_before_the_result() {
+        let block = WRITE_OK_MODE1.join(" | ");
+        let log = device_log(&WRITE_OK_MODE1);
+        // (a) 書けた + 動作記録あり
+        let (lines, cmds) = write_end_on(with_debug(vec![ack_write(true)], &log));
+        assert_eq!(lines, vec![format!("VEIN WRITELOG 99 {block}"), "VEIN SYNC WRITTEN 99 4".into()]);
+        assert_eq!(&cmds[..4], &[CMD_CONNECTION, CMD_WRITE_ENROLL, CMD_WRITE_DATA, CMD_GET_DEBUG]);
+        // (b) WRITE_ENROLL を断られた + 動作記録あり
+        let refused = device_log(&WRITE_REFUSED);
+        let mut slot = assembled(99, &TEMPLATE_MAGIC);
+        let script = with_debug(vec![connected(), Some(reply(CMD_WRITE_ENROLL, &[XG_ERR_FAIL, 0x04]))], &refused);
+        let lines = run_in(&mut slot, Command::SyncWrite(end_cmd(99)), script);
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].starts_with("VEIN WRITELOG 99 U:99,16252 "));
+        assert_eq!(lines[1], "ERR VEIN RC=04");
+        // (c2) WRITE_DATA が 3 回とも通らない (READ_FAIL) も読む
+        let (lines, cmds) = write_end_on(with_debug(vec![ack_write(false), ack_write(false), ack_write(false)], &log));
+        assert_eq!(lines, vec![format!("VEIN WRITELOG 99 {block}"), "ERR VEIN READ_FAIL".into()]);
+        assert_eq!(cmds.last(), Some(&CMD_READ_DATA));
+        // (c) 動作記録が読めない・塊が無い → 結果の行だけ
+        let (lines, cmds) = write_end_on(vec![ack_write(true), Some(reply(CMD_GET_DEBUG, &[XG_ERR_FAIL, XG_ERR_NO_SUPPORT]))]);
+        assert_eq!(lines, vec!["VEIN SYNC WRITTEN 99 4"]);
+        assert_eq!(cmds.last(), Some(&CMD_GET_DEBUG));
+        let (lines, _) = write_end_on(vec![ack_write(true)]);
+        assert_eq!(lines, vec!["VEIN SYNC WRITTEN 99 4"]);
+        let (lines, _) = write_end_on(with_debug(vec![ack_write(true)], &device_log(&["U:98,8156", "ret = 0"])));
+        assert_eq!(lines, vec!["VEIN SYNC WRITTEN 99 4"]);
+    }
+
+    #[test]
+    fn sync_write_does_not_read_the_log_unless_it_wrote() {
+        // (c3) WRITE_ENROLL が時間切れ → GET_DEBUG を送らない
+        let mut slot = assembled(99, &TEMPLATE_MAGIC);
+        let mut port = FakePort::new(vec![connected(), None]);
+        assert_eq!(run_on(&mut slot, Command::SyncWrite(end_cmd(99)), &mut port), vec!["ERR VEIN TIMEOUT"]);
+        assert!(port.sent.iter().all(|p| p[3] != CMD_GET_DEBUG));
+        // 接続の失敗
+        let mut slot = assembled(99, &TEMPLATE_MAGIC);
+        let mut port = FakePort::new(vec![None]);
+        assert_eq!(run_on(&mut slot, Command::SyncWrite(end_cmd(99)), &mut port), vec!["ERR VEIN NO_MODULE"]);
+        assert!(port.sent.iter().all(|p| p[3] != CMD_GET_DEBUG));
+        // (d) 塊・順序の誤り・先頭の誤りはモジュールに触らない
+        let log = device_log(&WRITE_OK_MODE1);
+        let mut slot = None;
+        let mut port = FakePort::new(debug_script(log.as_bytes()));
+        assert_eq!(run_on(&mut slot, Command::SyncWrite(chunk_cmd(99, 0, &TEMPLATE_MAGIC)), &mut port), vec!["VEIN SYNC WRITE 99 4"]);
+        assert_eq!(run_on(&mut slot, Command::SyncWrite(chunk_cmd(99, 8, &[1])), &mut port), vec!["ERR VEIN WRITE_SEQ"]);
+        assert_eq!(run_on(&mut slot, Command::SyncWrite(end_cmd(99)), &mut port), vec!["ERR VEIN WRITE_SEQ"]);
+        let mut slot = assembled(99, &[0xDE, 0xED, 0xDE, 0xEE]);
+        assert_eq!(run_on(&mut slot, Command::SyncWrite(end_cmd(99)), &mut port), vec!["ERR VEIN WRITE_HEADER"]);
+        assert!(port.sent.is_empty());
     }
 
     /// 抜き出した後も capture は今までと同じバイトを同じ順に送る (ID 1)
