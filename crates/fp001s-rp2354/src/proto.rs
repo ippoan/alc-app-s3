@@ -88,6 +88,69 @@ pub fn verify_frame(timeout_s: u8) -> [u8; 8] {
     [0xEF, 0xAA, body[0], body[1], body[2], body[3], body[4], p]
 }
 
+pub const MID_LED: u8 = 0x90;
+/// MID_LED's colours on the FP008 (manual 4.3.19 says 2 = white; on the FP008 it is blue, 2026-12-14 by eye)
+pub const LED_GREEN: u8 = 0;
+pub const LED_RED: u8 = 1;
+pub const LED_BLUE: u8 = 2;
+
+/// MID_LED [colour, 0 = on / 1 = off]
+pub fn led_frame(color: u8, on: bool) -> [u8; 8] {
+    let body = [MID_LED, 0x00, 0x02, color, u8::from(!on)];
+    let p = body.iter().fold(0u8, |a, &b| a ^ b);
+    [0xEF, 0xAA, body[0], body[1], body[2], body[3], body[4], p]
+}
+
+/// Takes the module's REPLYs to MID_LED (`EF AA 00 00 02 90 <result> <parity>`) out of the bytes for the host
+/// while `owed` says they answer this firmware's own LED commands; every other byte passes, in order. Bytes that
+/// could still be such a REPLY are held back (at most 7): `flush` lets them go when the line has gone quiet.
+pub struct LedReplyDrop {
+    held: [u8; 8],
+    n: usize,
+}
+
+impl LedReplyDrop {
+    const HEAD: [u8; 6] = [0xEF, 0xAA, MID_REPLY, 0x00, 0x02, MID_LED];
+
+    pub const fn new() -> Self {
+        Self { held: [0; 8], n: 0 }
+    }
+
+    /// Feeds one byte; `out` gets the bytes to pass on, `owed` is asked (and counts one down) when a whole LED
+    /// REPLY has come
+    pub fn push(&mut self, b: u8, owed: impl FnOnce() -> bool, out: &mut impl FnMut(&[u8])) {
+        if self.n >= Self::HEAD.len() || b == Self::HEAD[self.n] {
+            self.held[self.n] = b;
+            self.n += 1;
+            if self.n == self.held.len() {
+                if !owed() {
+                    out(&self.held);
+                }
+                self.n = 0;
+            }
+            return;
+        }
+        self.flush(out);
+        if b == Self::HEAD[0] {
+            self.held[0] = b;
+            self.n = 1;
+        } else {
+            out(&[b]);
+        }
+    }
+
+    pub fn holding(&self) -> bool {
+        self.n > 0
+    }
+
+    pub fn flush(&mut self, out: &mut impl FnMut(&[u8])) {
+        if self.n > 0 {
+            out(&self.held[..self.n]);
+            self.n = 0;
+        }
+    }
+}
+
 /// Picks the module's small frames out of its UART stream (images and templates, longer than CAP, are skipped).
 pub struct FrameParser {
     st: u8,

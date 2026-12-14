@@ -1,6 +1,6 @@
 [package]
 name = "alc-fp001s-rp2354"
-version = "0.1.0"
+version = "0.1.3"
 edition = "2021"
 description = "FP001S 顔・手のひら静脈端末 (RP2354A、ippoan/vein-base の pcb/fp001s_test_board t3) のファーム"
 publish = false
