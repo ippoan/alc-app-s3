@@ -88,7 +88,9 @@ pub fn label(partition: i8) -> &'static str {
 
 /// Buy the running trial image (the ROM rewrites its first sector; `work` is its 4 KiB work area).
 pub fn buy(work: &mut [u8; CHUNK]) -> bool {
-    let ok = unsafe { rom_data::explicit_buy(work.as_mut_ptr(), CHUNK as u32) == 0 };
+    // the ROM erases and writes flash with XIP off: no interrupt handler (they run from flash) may come in
+    // meanwhile, or the chip hangs (2026-12-14 on the board: the console stopped answering after `OTA CONFIRM`)
+    let ok = cortex_m::interrupt::free(|_| unsafe { rom_data::explicit_buy(work.as_mut_ptr(), CHUNK as u32) == 0 });
     if ok {
         embassy_rp::pac::WATCHDOG.scratch0().write_value(0);
     }

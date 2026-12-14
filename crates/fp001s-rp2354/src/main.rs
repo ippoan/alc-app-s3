@@ -10,6 +10,12 @@
 //! Presence: GP2 has a pull-up; once it has been seen low the module is an FP008 (`DEVICE ... BOARD=fp008`; the
 //! FP001S has no IRQ line and the pin stays high). On an FP008 a rising edge starts a MID_VERIFY by itself (when
 //! neither the host nor an earlier one is in flight) and its result comes out on the console as `EVT VERIFY ...`.
+//! Lights (FP008 only): someone in front (IRQ high) turns the module's green light on (with the presence-started
+//! verify); with no one there and nothing going on (no verify of this firmware's in flight, the host quiet for
+//! HOST_QUIET_MS) the green goes off and the blue light blinks slowly and dimly (led_task). A presence-started
+//! verify that matches blinks the red light twice (then green again while someone is still there). The module has no brightness setting,
+//! so the light is the shortest flash (an on and an off back to back) every DIM_PERIOD_MS; the module's REPLYs to
+//! those never reach the host (proto::LedReplyDrop).
 //! The module's camera (UVC) is the other port of the board's hub, not this chip's.
 //!
 //! The device key (src/key.rs) is the VoiceS3R's way: made on the board, kept in flash, never sent out; no Secure
@@ -32,7 +38,7 @@ use embassy_rp::gpio::{Input, Pull};
 use embassy_rp::peripherals::{TRNG, UART0, UART1, USB};
 use embassy_rp::watchdog::Watchdog;
 use embassy_time::{with_timeout, Duration, Instant, Timer};
-use portable_atomic::{AtomicBool, AtomicU64, Ordering};
+use portable_atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use embassy_rp::trng::Trng;
 use embassy_rp::uart::{BufferedInterruptHandler, BufferedUart, BufferedUartRx, BufferedUartTx, Config as UartConfig};
 use embassy_rp::usb::{Driver, InterruptHandler as UsbIrq};
@@ -74,6 +80,30 @@ static AUTO_AT: AtomicU64 = AtomicU64::new(0);
 const AUTO_VERIFY_S: u8 = 10;
 const AUTO_TIMEOUT_MS: u64 = (AUTO_VERIFY_S as u64 + 3) * 1000;
 const HOST_QUIET_MS: u64 = 20_000;
+
+/// the idle light (led_task): one flash = an on and an off back to back, every DIM_PERIOD_MS while lit (2026-12-14
+/// on the board by eye: 20..30 ms looked dim and steady, 35 ms flickered); lit BLINK_ON_MS, dark BLINK_OFF_MS
+const DIM_PERIOD_MS: u64 = 30;
+const BLINK_ON_MS: u64 = 2000;
+const BLINK_OFF_MS: u64 = 2000;
+/// the REPLYs to led_task's own MID_LED still to come (module_to_host drops them)
+static LED_OWED: AtomicU32 = AtomicU32::new(0);
+/// a presence-started verify matched: led_task blinks red RED_BLINKS times
+static VERIFY_OK: AtomicBool = AtomicBool::new(false);
+const RED_BLINKS: u32 = 2;
+const RED_MS: u64 = 250;
+/// the green light is on (presence_task lit it; led_task puts it out)
+static GREEN_ON: AtomicBool = AtomicBool::new(false);
+
+/// writes one MID_LED of this firmware's own to the module (its REPLY is owed: module_to_host drops it)
+async fn led_send(t: &mut BufferedUartTx, color: u8, on: bool) -> bool {
+    LED_OWED.fetch_add(1, Ordering::Relaxed);
+    let ok = t.write_all(&proto::led_frame(color, on)).await.is_ok();
+    if !ok {
+        LED_OWED.fetch_sub(1, Ordering::Relaxed);
+    }
+    ok
+}
 
 /// lines for the console from the other tasks (`EVT ...`); dropped when full
 static EVT: Channel<CriticalSectionRawMutex, proto::Line, 4> = Channel::new();
@@ -158,25 +188,128 @@ async fn host_to_module(mut usb_rx: Receiver<'static, UsbDrv>, tx: &'static Uart
 }
 
 /// UART0 -> host (interface 1) byte for byte, always read (a presence-started verify's REPLY is picked out here
-/// even with no host); a host that doesn't read loses the bytes after 50 ms instead of stalling this
+/// even with no host), less the REPLYs to led_task's own LED commands; a host that doesn't read loses the bytes
+/// after 50 ms instead of stalling this
 #[embassy_executor::task]
 async fn module_to_host(mut usb_tx: Sender<'static, UsbDrv>, mut uart_rx: BufferedUartRx) -> ! {
     let mut buf = [0u8; 64];
+    let mut out = [0u8; 64 + 8];
     let mut fp = proto::FrameParser::new();
+    let mut drop = proto::LedReplyDrop::new();
+    let owed = || LED_OWED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok();
     loop {
-        let Ok(n) = uart_rx.read(&mut buf).await else { continue };
-        for &b in &buf[..n] {
-            if let Some((mid, len)) = fp.push(b) {
-                if AUTO_AT.load(Ordering::Relaxed) != 0 {
-                    if let Some(l) = proto::verify_evt(mid, &fp.buf[..len]) {
-                        AUTO_AT.store(0, Ordering::Relaxed);
-                        let _ = EVT.try_send(l);
+        let mut m = 0;
+        let mut put = |b: &[u8]| {
+            out[m..m + b.len()].copy_from_slice(b);
+            m += b.len();
+        };
+        // bytes held back as a maybe-LED-REPLY go on when the line has been quiet for 20 ms
+        let read = if drop.holding() {
+            with_timeout(Duration::from_millis(20), uart_rx.read(&mut buf)).await.ok()
+        } else {
+            Some(uart_rx.read(&mut buf).await)
+        };
+        match read {
+            None => drop.flush(&mut put),
+            Some(Err(_)) => continue,
+            Some(Ok(n)) => {
+                for &b in &buf[..n] {
+                    if let Some((mid, len)) = fp.push(b) {
+                        if AUTO_AT.load(Ordering::Relaxed) != 0 {
+                            if let Some(l) = proto::verify_evt(mid, &fp.buf[..len]) {
+                                AUTO_AT.store(0, Ordering::Relaxed);
+                                if l.starts_with("EVT VERIFY OK") {
+                                    VERIFY_OK.store(true, Ordering::Relaxed);
+                                }
+                                let _ = EVT.try_send(l);
+                            }
+                        }
                     }
+                    drop.push(b, owed, &mut put);
                 }
             }
         }
-        if n > 0 {
-            let _ = with_timeout(Duration::from_millis(50), usb_tx.write_packet(&buf[..n])).await;
+        for c in out[..m].chunks(64) {
+            let _ = with_timeout(Duration::from_millis(50), usb_tx.write_packet(c)).await;
+        }
+    }
+}
+
+/// FP008 with no one in front and nothing going on: no verify of this firmware's in flight and the host quiet
+fn led_idle() -> bool {
+    let host = HOST_AT.load(Ordering::Relaxed);
+    SEEN_LOW.load(Ordering::Relaxed)
+        && !IRQ_HIGH.load(Ordering::Relaxed)
+        && AUTO_AT.load(Ordering::Relaxed) == 0
+        && (host == 0 || ms_since(host) > HOST_QUIET_MS)
+}
+
+/// The idle light: dim blue, BLINK_ON_MS lit and BLINK_OFF_MS dark, while led_idle(); it stops dark (each flash
+/// ends with an off) the moment the host or a verify takes the module
+#[embassy_executor::task]
+async fn led_task(tx: &'static UartTx) -> ! {
+    let mut flash = [0u8; 16];
+    flash[..8].copy_from_slice(&proto::led_frame(proto::LED_BLUE, true));
+    flash[8..].copy_from_slice(&proto::led_frame(proto::LED_BLUE, false));
+    let mut busy_since: Option<Instant> = None;
+    loop {
+        if VERIFY_OK.swap(false, Ordering::Relaxed) {
+            let host = HOST_AT.load(Ordering::Relaxed);
+            if host == 0 || ms_since(host) > HOST_QUIET_MS {
+                {
+                    let mut t = tx.lock().await;
+                    if led_send(&mut t, proto::LED_GREEN, false).await {
+                        GREEN_ON.store(false, Ordering::Relaxed);
+                    }
+                }
+                for _ in 0..RED_BLINKS {
+                    led_send(&mut *tx.lock().await, proto::LED_RED, true).await;
+                    Timer::after_millis(RED_MS).await;
+                    led_send(&mut *tx.lock().await, proto::LED_RED, false).await;
+                    Timer::after_millis(RED_MS).await;
+                }
+                if IRQ_HIGH.load(Ordering::Relaxed) {
+                    let mut t = tx.lock().await;
+                    if led_send(&mut t, proto::LED_GREEN, true).await {
+                        GREEN_ON.store(true, Ordering::Relaxed);
+                    }
+                }
+            }
+            continue;
+        }
+        if !led_idle() {
+            // the REPLYs owed have all come by now (or were lost): don't let a stale count eat the host's own
+            let at = *busy_since.get_or_insert_with(Instant::now);
+            if at.elapsed() > Duration::from_millis(300) {
+                LED_OWED.store(0, Ordering::Relaxed);
+            }
+            Timer::after_millis(100).await;
+            continue;
+        }
+        busy_since = None;
+        if GREEN_ON.load(Ordering::Relaxed) {
+            let mut t = tx.lock().await;
+            if led_idle() && led_send(&mut t, proto::LED_GREEN, false).await {
+                GREEN_ON.store(false, Ordering::Relaxed);
+            }
+        }
+        let lit = Instant::now();
+        while lit.elapsed() < Duration::from_millis(BLINK_ON_MS) {
+            {
+                let mut t = tx.lock().await;
+                if !led_idle() {
+                    break; // checked under the lock: the host's packet goes first
+                }
+                LED_OWED.fetch_add(2, Ordering::Relaxed);
+                if t.write_all(&flash).await.is_err() {
+                    LED_OWED.fetch_sub(2, Ordering::Relaxed);
+                }
+            }
+            Timer::after_millis(DIM_PERIOD_MS).await;
+        }
+        let dark = Instant::now();
+        while dark.elapsed() < Duration::from_millis(BLINK_OFF_MS) && led_idle() {
+            Timer::after_millis(100).await;
         }
     }
 }
@@ -211,7 +344,11 @@ async fn presence_task(mut irq: Input<'static>, tx: &'static UartTx) -> ! {
         let host_quiet = host == 0 || ms_since(host) > HOST_QUIET_MS;
         if now_high && SEEN_LOW.load(Ordering::Relaxed) && host_quiet && AUTO_AT.load(Ordering::Relaxed) == 0 {
             AUTO_AT.store(Instant::now().as_ticks().max(1), Ordering::Relaxed);
-            if tx.lock().await.write_all(&proto::verify_frame(AUTO_VERIFY_S)).await.is_err() {
+            let mut t = tx.lock().await;
+            if led_send(&mut t, proto::LED_GREEN, true).await {
+                GREEN_ON.store(true, Ordering::Relaxed);
+            }
+            if t.write_all(&proto::verify_frame(AUTO_VERIFY_S)).await.is_err() {
                 AUTO_AT.store(0, Ordering::Relaxed);
             } else {
                 let _ = EVT.try_send(proto::fmt(format_args!("EVT VERIFY START TIMEOUT_S={AUTO_VERIFY_S}")));
@@ -478,6 +615,7 @@ async fn main(spawner: Spawner) {
     spawner.spawn(module_to_host(usb_tx, uart_rx).unwrap());
     spawner.spawn(presence_task(irq, uart_tx).unwrap());
     spawner.spawn(ir_task(ir_rx).unwrap());
+    spawner.spawn(led_task(uart_tx).unwrap());
     let boot = ota::boot_info();
     PENDING.store(boot.buy_pending, Ordering::Relaxed);
     let mut flash = flash;
