@@ -379,21 +379,26 @@ pub fn is_pass(result: AlcoholResult, centi_mg_per_l: u16) -> bool {
     result == AlcoholResult::Normal && centi_mg_per_l == 0
 }
 
-/// イベントログ行 "アルコール 0.250 mg/L" / "アルコール 測定エラー"
+/// イベントログ行 "アルコール 0.000 mg/L" / "アルコール 0.190 mg/L (検知)" / "アルコール 測定エラー"。
+/// FC-1200 は 0.19 mg/L でも本体の判定を「正常」で返すため、合否は `is_pass` で決める
 pub fn event_line(result: AlcoholResult, centi_mg_per_l: u16) -> String {
     match result {
-        AlcoholResult::Normal => format!("アルコール {} mg/L", value_str(centi_mg_per_l)),
+        AlcoholResult::Normal if is_pass(result, centi_mg_per_l) => {
+            format!("アルコール {} mg/L", value_str(centi_mg_per_l))
+        }
+        AlcoholResult::Normal => format!("アルコール {} mg/L (検知)", value_str(centi_mg_per_l)),
         AlcoholResult::Over => format!("アルコール {} mg/L 以上 (OVER)", value_str(centi_mg_per_l)),
         AlcoholResult::BlowError => "アルコール 測定エラー (吹込不良)".to_string(),
     }
 }
 
 /// ホスト JSON / WS uplink (kind="alcohol") 共用の payload。
-/// ble-medical-gateway の測定 JSON と同じ 1 行オブジェクト形式
+/// ble-medical-gateway の測定 JSON と同じ 1 行オブジェクト形式。
+/// 本体が「正常」でも値が 0 より上なら `is_pass` に従い "over" で送る (値は実測のまま)
 pub fn payload_json(result: AlcoholResult, centi_mg_per_l: u16, use_count: u32) -> String {
     let result_str = match result {
-        AlcoholResult::Normal => "normal",
-        AlcoholResult::Over => "over",
+        AlcoholResult::Normal if is_pass(result, centi_mg_per_l) => "normal",
+        AlcoholResult::Normal | AlcoholResult::Over => "over",
         AlcoholResult::BlowError => "error",
     };
     format!(
@@ -751,7 +756,15 @@ mod tests {
 
     #[test]
     fn event_lines() {
-        assert_eq!(event_line(AlcoholResult::Normal, 0), "アルコール 0.000 mg/L");
+        assert_eq!(
+            event_line(AlcoholResult::Normal, 0),
+            "アルコール 0.000 mg/L"
+        );
+        // 本体が「正常」でも値があれば検知と分かる文言にする
+        assert_eq!(
+            event_line(AlcoholResult::Normal, 19),
+            "アルコール 0.190 mg/L (検知)"
+        );
         assert_eq!(
             event_line(AlcoholResult::Over, 25),
             "アルコール 0.250 mg/L 以上 (OVER)"
@@ -767,6 +780,11 @@ mod tests {
         assert_eq!(
             payload_json(AlcoholResult::Normal, 0, 150),
             r#"{"type":"alcohol","value":0.000,"unit":"mg/L","result":"normal","use_count":150}"#
+        );
+        // 本体が「正常」でも値が 0 より上なら over。値は実測のまま (上限 0.250 に置き換えない)
+        assert_eq!(
+            payload_json(AlcoholResult::Normal, 7, 151),
+            r#"{"type":"alcohol","value":0.070,"unit":"mg/L","result":"over","use_count":151}"#
         );
         assert_eq!(
             payload_json(AlcoholResult::Over, 25, 200),
