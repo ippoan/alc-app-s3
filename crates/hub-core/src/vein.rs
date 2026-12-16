@@ -364,6 +364,9 @@ pub enum VeinError {
     WriteHeader,
     /// モジュールが返したその他のエラーコード
     Rc(u8),
+    /// `VEIN CANCEL` で照合を打ち切った ([`IdentifyGate`])。指を待つ間か VERIFY を送る前なら即座に、
+    /// VERIFY を送った後ならモジュールの結果を受けてから (モジュールに止める命令は無い)
+    Canceled,
 }
 
 impl VeinError {
@@ -380,6 +383,7 @@ impl VeinError {
             Self::WriteTooSmall => "WRITE_TOO_SMALL".into(),
             Self::WriteHeader => "WRITE_HEADER".into(),
             Self::Rc(c) => format!("RC={c:02X}"),
+            Self::Canceled => "CANCELED".into(),
         }
     }
 }
@@ -396,6 +400,75 @@ pub trait Port {
     fn pause(&mut self, ms: u32);
     /// 端末の側の UART の速度を `bps` に替える ([`find_baud`] / [`switch_baud`])。既定は何もしない (速度を持たない口)
     fn set_baud(&mut self, _bps: u32) {}
+    /// `VEIN CANCEL` で照合の打ち切りを求められているか ([`IdentifyGate::is_canceled`])。
+    /// 指を待つ間 ([`settle_finger`]) と VERIFY の前後で見る。既定は false (取り消しを持たない口)
+    fn canceled(&self) -> bool {
+        false
+    }
+}
+
+/// 照合 (`VEIN IDENTIFY` 系・`VEIN VERIFY`・`VEIN AUTO` の照合) の状態。vein スレッドと console で共有する
+/// (Refs yhonda-ohishi-alc/alc-app#676)。`VEIN CANCEL` は読み取りスレッドの列に積まない — 積むと照合が終わるまで
+/// 列に残って効かない。console が [`IdentifyGate::cancel`] で直接印を立て、照合の手順が [`Port::canceled`] で見る。
+///
+/// 待機 → (begin) → 照合中 → (cancel) → 取消要求 → (end) → 待機。照合を始めるたびに印を下ろし、照合が
+/// 走っていないときの `cancel` は印を立てない (次の照合を巻き添えにしない)。1 つの値で持つので「照合が
+/// 終わった直後に印が立って残る」競合が無い
+#[derive(Debug, Default)]
+pub struct IdentifyGate(core::sync::atomic::AtomicU8);
+
+/// [`IdentifyGate::cancel`] の結果
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelOutcome {
+    /// 照合が走っていた。印を立てた (応答はその照合が `ERR VEIN CANCELED` で返す)
+    Requested,
+    /// すでに印が立っている (同じく応答は照合の側)
+    AlreadyRequested,
+    /// 照合が走っていない。印は立てない ([`CANCEL_IDLE_LINE`] を返す)
+    Idle,
+}
+
+impl IdentifyGate {
+    const IDLE: u8 = 0;
+    const RUNNING: u8 = 1;
+    const CANCELED: u8 = 2;
+
+    /// 照合を始める (前の印は下ろす)
+    pub fn begin(&self) {
+        self.0.store(Self::RUNNING, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 照合が終わった (印も下ろす)
+    pub fn end(&self) {
+        self.0.store(Self::IDLE, core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// `VEIN CANCEL`: 照合中なら印を立てる
+    pub fn cancel(&self) -> CancelOutcome {
+        use core::sync::atomic::Ordering::SeqCst;
+        match self.0.compare_exchange(Self::RUNNING, Self::CANCELED, SeqCst, SeqCst) {
+            Ok(_) => CancelOutcome::Requested,
+            Err(Self::CANCELED) => CancelOutcome::AlreadyRequested,
+            Err(_) => CancelOutcome::Idle,
+        }
+    }
+
+    /// 打ち切りを求められているか
+    pub fn is_canceled(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::SeqCst) == Self::CANCELED
+    }
+}
+
+/// 照合が走っていないときの `VEIN CANCEL` の応答
+pub const CANCEL_IDLE_LINE: &str = "VEIN CANCELED IDLE";
+
+/// `VEIN CANCEL` で打ち切れる命令か (照合 = VERIFY を送るもの)。vein スレッドはこれの前後で
+/// [`IdentifyGate::begin`] / [`IdentifyGate::end`] を呼ぶ
+pub fn is_cancelable(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Identify | Command::IdentifyKeep | Command::IdentifyKeepAll | Command::IdentifyKeepLate | Command::Verify(_)
+    )
 }
 
 /// 待ち時間 (ミリ秒)。**実機で未確認の値** — 合わなければここだけ直す
@@ -1385,7 +1458,14 @@ fn verify(
     id: u32,
     on_prompt: &mut dyn FnMut(Prompt),
 ) -> Result<Option<u32>, VeinError> {
+    // `VEIN CANCEL`: 送る前なら送らない。送った後は止める命令が無いので、結果を受けてから捨てる
+    if port.canceled() {
+        return Err(VeinError::Canceled);
+    }
     let p = send_and_await_final(port, t, CMD_VERIFY, &id.to_le_bytes(), on_prompt)?;
+    if port.canceled() {
+        return Err(VeinError::Canceled);
+    }
     match (p.data[0], p.data[1]) {
         (XG_ERR_SUCCESS, _) => Ok(Some(u32::from_le_bytes([p.data[1], p.data[2], p.data[3], p.data[4]]))),
         (XG_ERR_FAIL, XG_ERR_VERIFY) => Ok(None),
@@ -1447,15 +1527,24 @@ pub const SETTLE_POLL_MS: u32 = 50;
 
 /// 照合の前: 指の状態を問い合わせ、「有る」を見たら [`IDENTIFY_SETTLE_MS`] 待つ。
 /// 来なければ `t.finger_ms` ほどで諦める。非対応・失敗のときは待たない
-/// (どちらも続く VERIFY がモジュールの指待ちで受ける)
-fn settle_finger(port: &mut dyn Port, t: &Timeouts) {
+/// (どちらも続く VERIFY がモジュールの指待ちで受ける)。
+///
+/// 問い合わせのたびに `VEIN CANCEL` ([`Port::canceled`]) を見て、立っていれば [`VeinError::Canceled`]
+fn settle_finger(port: &mut dyn Port, t: &Timeouts) -> Result<(), VeinError> {
     for _ in 0..=t.finger_ms / SETTLE_POLL_MS {
+        if port.canceled() {
+            return Err(VeinError::Canceled);
+        }
         match finger_state(port, t) {
-            FingerReply::Present => return port.pause(IDENTIFY_SETTLE_MS),
+            FingerReply::Present => {
+                port.pause(IDENTIFY_SETTLE_MS);
+                break;
+            }
             FingerReply::Absent => port.pause(SETTLE_POLL_MS),
-            FingerReply::Unsupported | FingerReply::Failed(_) => return,
+            FingerReply::Unsupported | FingerReply::Failed(_) => break,
         }
     }
+    Ok(())
 }
 
 /// 本番の照合 (`VEIN IDENTIFY`): 接続 → 指が置ききるのを待つ → 1:N 照合 (VERIFY 0)。
@@ -1552,7 +1641,7 @@ pub fn identify_keep_late(port: &mut dyn Port, t: &Timeouts, on_prompt: &mut dyn
     let mut dup = 0u8;
     let head = (|| {
         connect(port, t)?;
-        settle_finger(port, t);
+        settle_finger(port, t)?;
         let info = exchange(port, t, CMD_GET_SYSTEM_INFO, &[])?;
         setting_ok(&info)?;
         dup = info.data[SYSINFO_DUP_CHECK_AT];
@@ -1650,7 +1739,7 @@ fn verify_settled(
     on_prompt: &mut dyn FnMut(Prompt),
 ) -> Result<Option<u32>, VeinError> {
     connect(port, t)?;
-    settle_finger(port, t);
+    settle_finger(port, t)?;
     verify(port, t, id, on_prompt)
 }
 
@@ -2547,6 +2636,8 @@ mod tests {
         bauds: Vec<u32>,
         /// 送信の回数。port を借りている間 (途中経過の受け取り中) にも外から読めるよう共有する
         sends: Rc<Cell<usize>>,
+        /// 送信がこの回数に達したら `VEIN CANCEL` が立っている ([`Port::canceled`])。`None` は立たない
+        cancel_at: Option<usize>,
     }
 
     impl FakePort {
@@ -2561,7 +2652,13 @@ mod tests {
                 pauses: Vec::new(),
                 bauds: Vec::new(),
                 sends: Rc::default(),
+                cancel_at: None,
             }
+        }
+
+        /// 送信が `n` 回に達したら取り消しが立つ port
+        fn canceling_at(script: Vec<Option<Vec<u8>>>, n: usize) -> Self {
+            Self { cancel_at: Some(n), ..Self::new(script) }
         }
     }
 
@@ -2593,6 +2690,9 @@ mod tests {
         }
         fn set_baud(&mut self, bps: u32) {
             self.bauds.push(bps);
+        }
+        fn canceled(&self) -> bool {
+            self.cancel_at.is_some_and(|n| self.sent.len() >= n)
         }
     }
 
@@ -5570,6 +5670,137 @@ mod tests {
         // 先頭の読み出しに失敗
         assert_eq!(t(vec![size(3000)]), Err(VeinError::ReadFail));
     }
+
+    // ---- 照合の打ち切り (`VEIN CANCEL`、Refs yhonda-ohishi-alc/alc-app#676) ----
+
+    #[test]
+    fn identify_gate_cancels_only_a_running_identify() {
+        let g = IdentifyGate::default();
+        // 走っていなければ印は立たない
+        assert_eq!(g.cancel(), CancelOutcome::Idle);
+        assert!(!g.is_canceled());
+        g.begin();
+        assert!(!g.is_canceled());
+        assert_eq!(g.cancel(), CancelOutcome::Requested);
+        assert!(g.is_canceled());
+        assert_eq!(g.cancel(), CancelOutcome::AlreadyRequested);
+        // 終われば印も下りる
+        g.end();
+        assert!(!g.is_canceled());
+        assert_eq!(g.cancel(), CancelOutcome::Idle);
+        // 照合を始めるたびに前の印を下ろす
+        g.begin();
+        g.cancel();
+        g.begin();
+        assert!(!g.is_canceled());
+        assert_eq!(CANCEL_IDLE_LINE, "VEIN CANCELED IDLE");
+    }
+
+    #[test]
+    fn only_identify_and_verify_are_cancelable() {
+        for c in [Command::Identify, Command::IdentifyKeep, Command::IdentifyKeepAll, Command::IdentifyKeepLate, Command::Verify(10)] {
+            assert!(is_cancelable(&c), "{c:?}");
+        }
+        for c in [
+            Command::Enroll(10, 1),
+            Command::SyncClear(10),
+            Command::SyncInfo,
+            Command::SyncReadStudy(10),
+            Command::Security(None),
+            Command::Auto(Some(30)),
+        ] {
+            assert!(!is_cancelable(&c), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn canceled_lines() {
+        assert_eq!(err_line(VeinError::Canceled), "ERR VEIN CANCELED");
+        // 自動の照合が打ち切られた行
+        assert_eq!(auto_line(&err_line(VeinError::Canceled)), "EVT VEIN AUTO ERR CANCELED");
+        // 取り消しを持たない口 (既定の `canceled`) は立たない
+        assert!(!FailAt(FakePort::new(vec![]), 0).canceled());
+    }
+
+    /// 途中経過を捨てる。打ち切りの試験は照合の前に止まって途中経過が出ない回が多いので、試験ごとの
+    /// クロージャにせず 1 つの関数にまとめる (出ない回だけの関数を作らない)
+    fn no_prompt(_: Prompt) {}
+
+    /// 送った命令の種類
+    fn cmds_of(port: &FakePort) -> Vec<u8> {
+        port.sent.iter().map(|p| p[3]).collect()
+    }
+
+    #[test]
+    fn identify_canceled_while_waiting_for_the_finger_does_not_send_verify() {
+        // 接続の直後 (指を 1 回も問い合わせる前) に立った
+        let mut port = FakePort::canceling_at(vec![connected(), finger(Some(0)), verified(Some(7))], 1);
+        assert_eq!(identify(&mut port, &Timeouts::DEFAULT, &mut no_prompt), Err(VeinError::Canceled));
+        assert_eq!(cmds_of(&port), vec![CMD_CONNECTION]);
+        // 指を待つ途中 (無い → 無い の後) に立った
+        let script = vec![connected(), finger(Some(0)), finger(Some(0)), finger(Some(0)), verified(Some(7))];
+        let mut port = FakePort::canceling_at(script, 3);
+        assert_eq!(identify(&mut port, &Timeouts::DEFAULT, &mut no_prompt), Err(VeinError::Canceled));
+        assert_eq!(cmds_of(&port), vec![CMD_CONNECTION, CMD_FINGER_STATE, CMD_FINGER_STATE]);
+        assert_eq!(port.pauses, vec![SETTLE_POLL_MS, SETTLE_POLL_MS]);
+        // 指が置ききるのを待っている間に立った (VERIFY の直前で止まる)
+        let mut port = FakePort::canceling_at(vec![connected(), finger(Some(1)), verified(Some(7))], 2);
+        assert_eq!(verify_id(&mut port, &Timeouts::DEFAULT, 10, &mut no_prompt), Err(VeinError::Canceled));
+        assert!(!cmds_of(&port).contains(&CMD_VERIFY));
+    }
+
+    #[test]
+    fn identify_canceled_after_verify_waits_for_the_result_and_drops_it() {
+        // VERIFY を送った後に立った: 結果 (当たり) は受けてから捨て、動作記録も読まない
+        let mut port = FakePort::canceling_at(vec![connected(), finger(Some(1)), verified(Some(7))], 3);
+        assert_eq!(run_on(&mut None, Command::Identify, &mut port), vec!["ERR VEIN CANCELED"]);
+        assert_eq!(cmds_of(&port), vec![CMD_CONNECTION, CMD_FINGER_STATE, CMD_VERIFY]);
+        let mut port = FakePort::canceling_at(vec![connected(), finger(Some(1)), verified(Some(10))], 3);
+        assert_eq!(run_on(&mut None, Command::Verify(10), &mut port), vec!["ERR VEIN CANCELED"]);
+    }
+
+    #[test]
+    fn identify_keep_canceled_before_verify_still_clears_the_scratch_id_and_restores_the_dup_check() {
+        let data = sample_chara(4);
+        // 取り消し無しで VERIFY が何回目の送信かを測る
+        let mut plain = FakePort::new(keep_script(&data, verified(Some(15))));
+        capture_identify(&mut plain, &Timeouts::DEFAULT, &mut no_prompt).unwrap();
+        let at = cmds_of(&plain).iter().position(|&c| c == CMD_VERIFY).unwrap();
+        // VERIFY の直前に立った: 撮影は済み・作業用 ID は消した後。VERIFY を送らず重複登録の検査を戻す
+        let mut script = keep_script(&data, verified(Some(15)));
+        script.remove(at); // 送らない VERIFY の応答を抜く
+        let mut port = FakePort::canceling_at(script, at);
+        assert_eq!(run_on(&mut None, Command::IdentifyKeep, &mut port), vec!["ERR VEIN CANCELED"]);
+        let cmds = cmds_of(&port);
+        assert!(!cmds.contains(&CMD_VERIFY));
+        assert_eq!(cmds[at - 1], CMD_CLEAR_ENROLL);
+        assert_eq!(port.sent.last().unwrap(), &command(CMD_SET_DUP_CHECK, &[1]).to_vec());
+        // VERIFY の後に立った (KEEP ALL): 結果を受けてから同じく戻す。記録は出さない
+        let mut port = FakePort::canceling_at(keep_script(&data, verified(None)), at + 1);
+        assert_eq!(run_on(&mut None, Command::IdentifyKeepAll, &mut port), vec!["ERR VEIN CANCELED"]);
+        assert_eq!(port.sent.last().unwrap(), &command(CMD_SET_DUP_CHECK, &[1]).to_vec());
+    }
+
+    #[test]
+    fn identify_keep_late_canceled_ends_with_the_err_line_and_restores_the_dup_check() {
+        // 指を待つ間に立った: 重複登録の検査にはまだ触れていない
+        let mut port = FakePort::canceling_at(vec![connected(), finger(Some(0)), finger(Some(1))], 2);
+        let mut lines = Vec::new();
+        identify_keep_late(&mut port, &Timeouts::DEFAULT, &mut no_prompt, &mut |l| lines.push(l));
+        assert_eq!(lines, vec!["ERR VEIN CANCELED"]);
+        assert_eq!(cmds_of(&port), vec![CMD_CONNECTION, CMD_FINGER_STATE]);
+        // 重複を切った後、VERIFY の直前に立った: VERIFY を送らずに戻す
+        let mut script = late_head(1, None);
+        script.pop();
+        script.push(set_dup_ok());
+        let mut port = FakePort::canceling_at(script, 4);
+        let mut lines = Vec::new();
+        run_each(Command::IdentifyKeepLate, &mut None, &mut port, &Timeouts::DEFAULT, &mut no_prompt, &mut |l| lines.push(l));
+        assert_eq!(lines, vec!["ERR VEIN CANCELED"]);
+        assert_eq!(
+            cmds_of(&port),
+            vec![CMD_CONNECTION, CMD_FINGER_STATE, CMD_GET_SYSTEM_INFO, CMD_SET_DUP_CHECK, CMD_SET_DUP_CHECK]
+        );
+        assert_eq!(port.sent.last().unwrap(), &command(CMD_SET_DUP_CHECK, &[1]).to_vec());
+    }
 }
-
-
