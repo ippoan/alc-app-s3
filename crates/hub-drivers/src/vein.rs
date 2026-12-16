@@ -14,6 +14,9 @@
 //!   `SYNC WRITE` の組み立て中のデータはこのスレッドが持つ。**記録を出すのは `VEIN RECORD` 行だけ**
 //!   (受けたデータ・読んだ記録はログに出さない)
 //! - `VEIN SAY <x>` を再生スレッド (speaker) へ取り次ぐ
+//! - `VEIN CANCEL`: 走っている照合を打ち切る。**列に積まない** (積むと照合が終わるまで残って効かない) —
+//!   console が共有の印 ([`proto::IdentifyGate`]) を直接立て、照合の手順が指を待つ間と VERIFY の前後で見る
+//!   (Refs yhonda-ohishi-alc/alc-app#676)
 //!
 //! **指の見張り** (ippoan/alc-app#436): 読み取りスレッドは依頼が無い回だけ指の有無を
 //! 問い合わせ ([`proto::FingerWatch`])、「無い → 有る」に変わったときに `EVT VEIN FINGER` を
@@ -47,7 +50,9 @@ use esp_idf_svc::hal::{
     units::Hertz,
 };
 
-use alc_hub_core::vein::{self as proto, Port, Timeouts, VeinError, VeinVoice};
+use alc_hub_core::vein::{
+    self as proto, CancelOutcome, IdentifyGate, Port, Timeouts, VeinError, VeinVoice,
+};
 
 use crate::speaker::Sound;
 
@@ -74,9 +79,20 @@ pub struct Link {
     /// 再生スレッドの送信口。音は UART より後に立つので、立ったら
     /// [`Link::set_speaker`] で入れる (初期化に失敗したら空のまま)
     speaker: Arc<OnceLock<Sender<Sound>>>,
+    /// 照合の状態と `VEIN CANCEL` の印 (読み取りスレッドの [`UartPort`] と共有)
+    gate: Arc<IdentifyGate>,
 }
 
 impl Link {
+    /// `VEIN CANCEL`。照合中なら印を立てるだけで何も出さない (照合が `ERR VEIN CANCELED` /
+    /// `EVT VEIN AUTO ERR CANCELED` で返す)。照合が無ければ `VEIN CANCELED IDLE` を返し、印は立てない
+    pub fn cancel(&self) {
+        match self.gate.cancel() {
+            CancelOutcome::Requested | CancelOutcome::AlreadyRequested => {}
+            CancelOutcome::Idle => println!("{}", proto::CANCEL_IDLE_LINE),
+        }
+    }
+
     /// `VEIN CAPTURE`。結果は読み取りスレッドが後から 1 行で出す。
     /// 続けて届いた分は順番に読む (同時には読まない)
     pub fn capture(&self) {
@@ -128,8 +144,8 @@ impl Link {
     }
 }
 
-/// UART を [`Port`] に見せる
-struct UartPort(UartDriver<'static>);
+/// UART を [`Port`] に見せる。`VEIN CANCEL` の印も持つ
+struct UartPort(UartDriver<'static>, Arc<IdentifyGate>);
 
 impl Port for UartPort {
     fn send(&mut self, bytes: &[u8]) -> bool {
@@ -156,6 +172,10 @@ impl Port for UartPort {
             log::warn!("vein: UART の速度を {bps} にできない: {e:?}");
         }
     }
+
+    fn canceled(&self) -> bool {
+        self.1.is_canceled()
+    }
 }
 
 /// UART を開いて読み取りスレッドを立てる。ピンは呼び出し側 (main.rs) が
@@ -178,6 +198,8 @@ pub fn start(
     // 再生スレッドの送信口。読み取りスレッドも「離して」のビープに使う
     let speaker: Arc<OnceLock<Sender<Sound>>> = Arc::new(OnceLock::new());
     let beeper = Arc::clone(&speaker);
+    let gate = Arc::new(IdentifyGate::default());
+    let port_gate = Arc::clone(&gate);
 
     // NVS も flash も触らないので PSRAM スタックでよい。登録データ (最大 8KB) と
     // 復号した記録・16 進の行はヒープに置く。スタックは 32KB: 取り出し
@@ -189,7 +211,7 @@ pub fn start(
         .name("vein".into())
         .stack_size(32 * 1024)
         .spawn(move || {
-            let mut port = UartPort(driver);
+            let mut port = UartPort(driver, port_gate);
             // 端末の側の今の速度 (`VEIN TEST BAUD` で替わる)
             let (mut baud, up) = proto::bring_up_baud(&mut port, &Timeouts::DEFAULT);
             match up {
@@ -376,6 +398,11 @@ pub fn start(
                 if let Request::Run(cmd) = req {
                     // SYNC WRITE の途中の塊だけは UART に触れない。ほかはモジュールの状態が変わりうる
                     let touches = !matches!(cmd, proto::Command::SyncWrite(proto::WriteCommand::Chunk { .. }));
+                    // 照合 (自動の照合も) の間だけ `VEIN CANCEL` を受ける。始めるたびに前の印を下ろす
+                    let cancelable = proto::is_cancelable(&cmd);
+                    if cancelable {
+                        port.1.begin();
+                    }
                     // 行は 1 行ずつ 1 回の write で出す (VEIN RECORD は 1 行 2 千文字を超える)。
                     // 受けたデータ・読んだ記録はここから先ログに出さない
                     // KEEP LATE は結果の行を後ろの撮影より先に出す (run_each が出せた順に渡す)
@@ -387,6 +414,9 @@ pub fn start(
                             emit_whole_line(&line)
                         }
                     });
+                    if cancelable {
+                        port.1.end();
+                    }
                     if touches {
                         watch.after_capture();
                     }
@@ -416,6 +446,7 @@ pub fn start(
     Ok(Link {
         capture_tx,
         speaker,
+        gate,
     })
 }
 

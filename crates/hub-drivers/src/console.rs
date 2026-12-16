@@ -349,18 +349,27 @@ pub fn handle_common(
         // 使わない。`BOARD=` (板種) は元 `STATUS` にあったが、板種は不変なので
         // 名乗りの側が筋 ([`HostKind::has_board`])。`FLAVOR=` (ビルド種別) は
         // **常に末尾** — ホストは 2 語目 (kind) を読み、残りは `KEY=` で拾う
+        //
+        // `CAPS=` (できること) は**指静脈を積む build (`vein`) だけ** FLAVOR の前に足す — 他の機種の名乗りは
+        // 変えない。`CANCEL` = `VEIN CANCEL` を受ける (Refs yhonda-ohishi-alc/alc-app#676)。古いファームは
+        // 付かないので、ホストは無ければ CANCEL を送らない (送ると `ERR VEIN: …`)
         HostCommand::Device => {
             let ver = alc_hub_common::config::firmware_version_full();
+            let caps = if cfg!(feature = "vein") {
+                " CAPS=CANCEL"
+            } else {
+                ""
+            };
             if kind.has_board() {
                 let board = status.lock().map(|s| s.board).unwrap_or_default();
                 println!(
-                    "DEVICE {} VER={} BOARD={} FLAVOR={flavor}",
+                    "DEVICE {} VER={} BOARD={}{caps} FLAVOR={flavor}",
                     kind.label(),
                     ver,
                     board.label()
                 );
             } else {
-                println!("DEVICE {} VER={} FLAVOR={flavor}", kind.label(), ver);
+                println!("DEVICE {} VER={}{caps} FLAVOR={flavor}", kind.label(), ver);
             }
         }
         // ヒープ状態の即時応答 (定期出力 EVT HEAP と同じ計測、heap.rs 参照)
@@ -509,6 +518,7 @@ pub fn handle_common(
         HostCommand::VeinCapture
         | HostCommand::VeinSay(_)
         | HostCommand::VeinFingerQuery
+        | HostCommand::VeinCancel
         | HostCommand::VeinTest(_)
         | HostCommand::Vein(_) => {
             println!("{}", alc_hub_core::vein::UNSUPPORTED_LINE)

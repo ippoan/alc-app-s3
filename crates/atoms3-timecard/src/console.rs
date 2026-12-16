@@ -24,6 +24,7 @@
 //! | `THERMO ON\|OFF` / `THERMO STATUS` | 体温計につなぐか (共通実装、保存しない・電源投入時は ON)。`OK THERMO=<0\|1>` / `THERMO=<0\|1>`。運行管理者の画面の間はホストが OFF にする |
 //! | `VEIN CAPTURE` | 指静脈を読む (`vein` feature)。`VEIN CHARA <hex>` / `ERR VEIN <reason>`。feature 無しは共通実装が `ERR VEIN: unsupported` |
 //! | `VEIN SAY PLACE\|AGAIN\|ENROLLED\|FAILED` | 案内音声 (`vein` feature)。`OK VEIN SAY <x>` |
+//! | `VEIN CANCEL` | 走っている照合 (`VEIN IDENTIFY` 系・`VEIN VERIFY`・`VEIN AUTO` の照合) を打ち切る (`vein` feature)。照合中は照合の応答が `ERR VEIN CANCELED` (自動は `EVT VEIN AUTO ERR CANCELED`)、照合が無ければ `VEIN CANCELED IDLE` |
 //! | `VEIN FINGER?` | 指の有無を 1 回問い合わせる (`vein` feature)。`VEIN FINGER 0\|1` / `ERR VEIN UNSUPPORTED` / `ERR VEIN <reason>` |
 //! | `VEIN ENROLL <id>` / `VEIN IDENTIFY [KEEP]` / `VEIN SYNC WRITE\|CLEAR …` | 照合をモジュールで行う本番の口 (`vein` feature、ippoan/alc-app#436)。行の形は docs/console-protocol.md |
 //! | `HB OK` / `HB NG <reason>` (末尾 `call=0\|1` / `grace=<秒>`) | 警告デバイスの heartbeat (`vein` feature)。**返信しない**。初回で武装し、途切れたら鳴る (main.rs の「警告デバイスを兼ねる」節) |
@@ -179,6 +180,9 @@ fn handle_line(
         HostCommand::VeinSay(voice) => vein.say(voice),
         #[cfg(feature = "vein")]
         HostCommand::VeinFingerQuery => vein.finger_query(),
+        // 走っている照合を打ち切る。列に積まずに印を立てる (照合中なら応答は照合の側)
+        #[cfg(feature = "vein")]
+        HostCommand::VeinCancel => vein.cancel(),
         #[cfg(feature = "vein")]
         HostCommand::VeinTest(cmd) => vein.test(cmd),
         #[cfg(feature = "vein")]

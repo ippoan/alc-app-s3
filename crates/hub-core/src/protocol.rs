@@ -278,6 +278,10 @@ pub enum HostCommand {
     /// 指の有無を 1 回だけ問い合わせる (`VEIN FINGER?`)。応答は `VEIN FINGER 0|1` /
     /// `ERR VEIN UNSUPPORTED` / `ERR VEIN <reason>`。実機で指の状態コマンドが通るかの確認用
     VeinFingerQuery,
+    /// 走っている照合を打ち切る (`VEIN CANCEL`、Refs yhonda-ohishi-alc/alc-app#676)。読み取りスレッドの列に積まず
+    /// console が直接印を立てる ([`crate::vein::IdentifyGate`])。照合中なら応答はその照合が `ERR VEIN CANCELED`
+    /// (自動の照合は `EVT VEIN AUTO ERR CANCELED`) で返し、照合が無ければ `VEIN CANCELED IDLE`
+    VeinCancel,
     /// 試験用 (`VEIN TEST ENROLL|VERIFY|CLEAR <id>` / `VEIN TEST CAPACITY`)。モジュール自身の
     /// 登録と照合で撮像を確かめる診断。結果は 1 行 (`VEIN TEST …` / `ERR VEIN <reason>`)。
     /// id は 2〜9 だけ (VERIFY は 0 = 1:N も可)
@@ -732,6 +736,10 @@ pub fn parse_line(line: &str, default_qr_timeout_ms: u64) -> Result<Option<HostC
                 }
             },
             Some("FINGER?") => HostCommand::VeinFingerQuery,
+            Some("CANCEL") => match it.next() {
+                None => HostCommand::VeinCancel,
+                Some(_) => return Err("ERR VEIN: CANCEL に引数は要りません".into()),
+            },
             Some("TEST") => parse_vein_test(&mut it)?,
             // 本数は省略で既定 (4)。1〜6 を選べる (この機種の 1 人あたりの枠)
             Some("ENROLL") => {
@@ -783,7 +791,7 @@ pub fn parse_line(line: &str, default_qr_timeout_ms: u64) -> Result<Option<HostC
                 (Some("ON"), Some(Some(n)), None) => HostCommand::Vein(crate::vein::Command::Auto(Some(n))),
                 _ => return Err("ERR VEIN: AUTO は ON <1〜300> か OFF です".into()),
             },
-            _ => return Err("ERR VEIN: CAPTURE|SAY|FINGER?|ENROLL|IDENTIFY|VERIFY|SYNC|SECURITY|AUTO|TEST が必要です".into()),
+            _ => return Err("ERR VEIN: CAPTURE|SAY|FINGER?|CANCEL|ENROLL|IDENTIFY|VERIFY|SYNC|SECURITY|AUTO|TEST が必要です".into()),
         },
         // `PAIR` または `BLE PAIR`
         "PAIR" => HostCommand::BlePair,
@@ -1721,7 +1729,7 @@ mod tests {
         assert!(parse_line("VEIN SAY HELLO", T).is_err());
         assert_eq!(
             parse_line("VEIN", T),
-            Err("ERR VEIN: CAPTURE|SAY|FINGER?|ENROLL|IDENTIFY|VERIFY|SYNC|SECURITY|AUTO|TEST が必要です".into())
+            Err("ERR VEIN: CAPTURE|SAY|FINGER?|CANCEL|ENROLL|IDENTIFY|VERIFY|SYNC|SECURITY|AUTO|TEST が必要です".into())
         );
         assert!(parse_line("VEIN ENROLL", T).is_err());
         // 試験用 (モジュール自身の登録と照合)。ID は 2〜9 だけ
@@ -1849,6 +1857,22 @@ mod tests {
         );
         // `?` の無い形は受けない
         assert!(parse_line("VEIN FINGER", T).is_err());
+    }
+
+    #[test]
+    fn vein_cancel_parse() {
+        assert_eq!(
+            parse_line("VEIN CANCEL", T),
+            Ok(Some(HostCommand::VeinCancel))
+        );
+        assert_eq!(
+            parse_line("vein cancel", T),
+            Ok(Some(HostCommand::VeinCancel))
+        );
+        assert_eq!(
+            parse_line("VEIN CANCEL NOW", T),
+            Err("ERR VEIN: CANCEL に引数は要りません".into())
+        );
     }
 
     #[test]
