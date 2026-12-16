@@ -5722,6 +5722,10 @@ mod tests {
         assert!(!FailAt(FakePort::new(vec![]), 0).canceled());
     }
 
+    /// 途中経過を捨てる。打ち切りの試験は照合の前に止まって途中経過が出ない回が多いので、試験ごとの
+    /// クロージャにせず 1 つの関数にまとめる (出ない回だけの関数を作らない)
+    fn no_prompt(_: Prompt) {}
+
     /// 送った命令の種類
     fn cmds_of(port: &FakePort) -> Vec<u8> {
         port.sent.iter().map(|p| p[3]).collect()
@@ -5731,17 +5735,17 @@ mod tests {
     fn identify_canceled_while_waiting_for_the_finger_does_not_send_verify() {
         // 接続の直後 (指を 1 回も問い合わせる前) に立った
         let mut port = FakePort::canceling_at(vec![connected(), finger(Some(0)), verified(Some(7))], 1);
-        assert_eq!(identify(&mut port, &Timeouts::DEFAULT, &mut |_| {}), Err(VeinError::Canceled));
+        assert_eq!(identify(&mut port, &Timeouts::DEFAULT, &mut no_prompt), Err(VeinError::Canceled));
         assert_eq!(cmds_of(&port), vec![CMD_CONNECTION]);
         // 指を待つ途中 (無い → 無い の後) に立った
         let script = vec![connected(), finger(Some(0)), finger(Some(0)), finger(Some(0)), verified(Some(7))];
         let mut port = FakePort::canceling_at(script, 3);
-        assert_eq!(identify(&mut port, &Timeouts::DEFAULT, &mut |_| {}), Err(VeinError::Canceled));
+        assert_eq!(identify(&mut port, &Timeouts::DEFAULT, &mut no_prompt), Err(VeinError::Canceled));
         assert_eq!(cmds_of(&port), vec![CMD_CONNECTION, CMD_FINGER_STATE, CMD_FINGER_STATE]);
         assert_eq!(port.pauses, vec![SETTLE_POLL_MS, SETTLE_POLL_MS]);
         // 指が置ききるのを待っている間に立った (VERIFY の直前で止まる)
         let mut port = FakePort::canceling_at(vec![connected(), finger(Some(1)), verified(Some(7))], 2);
-        assert_eq!(verify_id(&mut port, &Timeouts::DEFAULT, 10, &mut |_| {}), Err(VeinError::Canceled));
+        assert_eq!(verify_id(&mut port, &Timeouts::DEFAULT, 10, &mut no_prompt), Err(VeinError::Canceled));
         assert!(!cmds_of(&port).contains(&CMD_VERIFY));
     }
 
@@ -5760,7 +5764,7 @@ mod tests {
         let data = sample_chara(4);
         // 取り消し無しで VERIFY が何回目の送信かを測る
         let mut plain = FakePort::new(keep_script(&data, verified(Some(15))));
-        capture_identify(&mut plain, &Timeouts::DEFAULT, &mut |_| {}).unwrap();
+        capture_identify(&mut plain, &Timeouts::DEFAULT, &mut no_prompt).unwrap();
         let at = cmds_of(&plain).iter().position(|&c| c == CMD_VERIFY).unwrap();
         // VERIFY の直前に立った: 撮影は済み・作業用 ID は消した後。VERIFY を送らず重複登録の検査を戻す
         let mut script = keep_script(&data, verified(Some(15)));
@@ -5782,7 +5786,7 @@ mod tests {
         // 指を待つ間に立った: 重複登録の検査にはまだ触れていない
         let mut port = FakePort::canceling_at(vec![connected(), finger(Some(0)), finger(Some(1))], 2);
         let mut lines = Vec::new();
-        identify_keep_late(&mut port, &Timeouts::DEFAULT, &mut |_| {}, &mut |l| lines.push(l));
+        identify_keep_late(&mut port, &Timeouts::DEFAULT, &mut no_prompt, &mut |l| lines.push(l));
         assert_eq!(lines, vec!["ERR VEIN CANCELED"]);
         assert_eq!(cmds_of(&port), vec![CMD_CONNECTION, CMD_FINGER_STATE]);
         // 重複を切った後、VERIFY の直前に立った: VERIFY を送らずに戻す
@@ -5791,7 +5795,7 @@ mod tests {
         script.push(set_dup_ok());
         let mut port = FakePort::canceling_at(script, 4);
         let mut lines = Vec::new();
-        run_each(Command::IdentifyKeepLate, &mut None, &mut port, &Timeouts::DEFAULT, &mut |_| {}, &mut |l| lines.push(l));
+        run_each(Command::IdentifyKeepLate, &mut None, &mut port, &Timeouts::DEFAULT, &mut no_prompt, &mut |l| lines.push(l));
         assert_eq!(lines, vec!["ERR VEIN CANCELED"]);
         assert_eq!(
             cmds_of(&port),
