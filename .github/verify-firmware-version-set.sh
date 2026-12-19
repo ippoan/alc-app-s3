@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 5 つの実行ファイルの main.rs が、自分の crate の版を名乗る登録
+# 6 つの実行ファイルの main.rs が、自分の crate の版を名乗る登録
 # (`set_firmware_version(env!("CARGO_PKG_VERSION"))`) を持っているかを検査する
 # (Refs ippoan/alc-app#436)。
 #
@@ -15,6 +15,7 @@ for f in \
   crates/atoms3-print/src/main.rs \
   crates/atoms3-timecard/src/main.rs \
   crates/atoms3-alarm/src/main.rs \
+  crates/c6-station/src/main.rs \
   crates/atoms3-nfc/src/main.rs; do
   if ! grep -qF 'set_firmware_version(env!("CARGO_PKG_VERSION"))' "$f"; then
     echo "::error file=$f::set_firmware_version(env!(\"CARGO_PKG_VERSION\")) が無い — 機体が hub-common の版を名乗り、manifest と食い違う"

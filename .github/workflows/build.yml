@@ -187,6 +187,13 @@ jobs:
           - { name: atoms3-nfc-s3r,
               cmd: "ESP_IDF_SYS_ROOT_CRATE=alc-hub-atoms3-nfc ATOMS3_NFC_VOICES3R=1 ESP_IDF_SDKCONFIG_DEFAULTS='crates/atoms3-nfc/sdkconfig.defaults;crates/atoms3-nfc/sdkconfig.voices3r.defaults' cargo check --release --locked -p alc-hub-atoms3-nfc --features ble",
               cache_key: build-nfc-s3r }
+          # Station C6 (vein-base print_d)。これだけ **ESP32-C6 (riscv)**。target / MCU / root crate は
+          # crates/c6-station/.cargo/config.toml が持つので、そこへ cd してビルドする。
+          # build の leg (下) と**同じキーにすること**
+          - { name: c6-station,
+              cmd: "cd crates/c6-station && cargo check --release --locked",
+              chip: esp32c6,
+              cache_key: build-c6-station }
 
     steps:
       - name: Checkout
@@ -218,9 +225,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .embuild
-          key: esp-idf-tools-${{ runner.os }}-${{ hashFiles('.cargo/config.toml') }}
+          key: esp-idf-tools-${{ matrix.chip }}${{ runner.os }}-${{ hashFiles('.cargo/config.toml') }}
           restore-keys: |
-            esp-idf-tools-${{ runner.os }}-
+            esp-idf-tools-${{ matrix.chip }}${{ runner.os }}-
 
       # esp ツールチェーン (数百MB) のダウンロードを毎回やらない。
       # 新しい Rust ESP リリースに上げたい時は key の -v3 を上げて invalidate。
@@ -346,9 +353,9 @@ jobs:
         if: matrix.name == 'atoms3-nfc-s3r'
         run: bash .github/verify-voices3r-sdkconfig.sh
 
-      # 5 つの main が自分の crate の版を名乗る登録を持つか (hub-common の単体テストは
+      # 6 つの main が自分の crate の版を名乗る登録を持つか (hub-common の単体テストは
       # CI で走らないので grep で見る)。leg 共通の検査なので 1 leg だけで回す
-      - name: Verify firmware version registration (5 mains)
+      - name: Verify firmware version registration (6 mains)
         if: matrix.name == 'common'
         run: bash .github/verify-firmware-version-set.sh
 
@@ -477,6 +484,18 @@ jobs:
             # 揃えてある (理由はファイル冒頭)
             partition_table: crates/atoms3-nfc/partitions-voices3r.csv
             cache_key: build-nfc-s3r
+          # Station C6 (docs/station-c6.html)。**ESP32-C6 (riscv)** なので dir / chip / target を持つ
+          # (ほかの leg は省略 = ルート / esp32s3 / xtensa)。8MB Flash でレイアウトは timecard と共通
+          - name: c6-station
+            bin: alc-hub-c6-station
+            build_env: ''
+            cargo_args: ''
+            dir: crates/c6-station
+            chip: esp32c6
+            target: riscv32imac-esp-espidf
+            flash_size: 8mb
+            partition_table: crates/atoms3-timecard/partitions.csv
+            cache_key: build-c6-station
 
     steps:
       - name: Checkout
@@ -510,9 +529,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: .embuild
-          key: esp-idf-tools-${{ runner.os }}-${{ hashFiles('.cargo/config.toml') }}
+          key: esp-idf-tools-${{ matrix.chip }}${{ runner.os }}-${{ hashFiles('.cargo/config.toml') }}
           restore-keys: |
-            esp-idf-tools-${{ runner.os }}-
+            esp-idf-tools-${{ matrix.chip }}${{ runner.os }}-
 
       # esp ツールチェーン (数百MB) のダウンロードを毎回やらない。
       # 新しい Rust ESP リリースに上げたい時は key の -v3 を上げて invalidate。
@@ -649,6 +668,7 @@ jobs:
           SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
         run: |
+          cd "${{ matrix.dir || '.' }}"
           env ${{ matrix.build_env }} cargo build --release --locked -p ${{ matrix.bin }} ${{ matrix.cargo_args }}
           sccache --show-stats
 
@@ -668,10 +688,10 @@ jobs:
 
       - name: Save merged flashable image
         run: |
-          espflash save-image --chip esp32s3 --merge \
+          espflash save-image --chip ${{ matrix.chip || 'esp32s3' }} --merge \
             --flash-size ${{ matrix.flash_size }} \
             --partition-table ${{ matrix.partition_table }} \
-            target/xtensa-esp32s3-espidf/release/${{ matrix.bin }} \
+            target/${{ matrix.target || 'xtensa-esp32s3-espidf' }}/release/${{ matrix.bin }} \
             ${{ matrix.bin }}-merged.bin
 
       # Web インストーラー用に merged を 2 分割し、NVS/phy_init 領域
@@ -703,8 +723,8 @@ jobs:
       # merged と違い bootloader/partition table を含まない (ota.rs 参照)
       - name: Save OTA app image
         run: |
-          espflash save-image --chip esp32s3 \
-            target/xtensa-esp32s3-espidf/release/${{ matrix.bin }} \
+          espflash save-image --chip ${{ matrix.chip || 'esp32s3' }} \
+            target/${{ matrix.target || 'xtensa-esp32s3-espidf' }}/release/${{ matrix.bin }} \
             ${{ matrix.bin }}-app.bin
 
       # 開発機向け dev バリアント (mem-hud = ステータスバーに RAM/PSRAM 使用率)。
@@ -866,7 +886,9 @@ jobs:
           echo "alarm_version=$ALARM_VERSION" >> "$GITHUB_OUTPUT"
           NFC_VERSION=$(grep '^version' crates/atoms3-nfc/Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')
           echo "nfc_version=$NFC_VERSION" >> "$GITHUB_OUTPUT"
-          echo "cores3: $VERSION / atoms3-print: $ATOMS3_VERSION / timecard: $TIMECARD_VERSION / alarm: $ALARM_VERSION / bp-station: $NFC_VERSION"
+          C6_VERSION=$(grep '^version' crates/c6-station/Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')
+          echo "c6_version=$C6_VERSION" >> "$GITHUB_OUTPUT"
+          echo "cores3: $VERSION / atoms3-print: $ATOMS3_VERSION / timecard: $TIMECARD_VERSION / alarm: $ALARM_VERSION / bp-station: $NFC_VERSION / c6-station: $C6_VERSION"
 
       - name: Assemble Pages site
         run: |
@@ -877,6 +899,7 @@ jobs:
           cp docs/alarm.html _site/
           cp docs/atoms3-nfc.html _site/
           cp docs/vein.html _site/
+          cp docs/station-c6.html _site/
           # boot/main = Web インストーラー用 (manifest の parts、NVS 温存 #48)。
           # merged = espflash/esptool で offset 0 に一括書き込みする CLI 用
           # (この経路は従来どおり NVS が消える)。app = OTA 用
@@ -916,6 +939,10 @@ jobs:
           cp alc-hub-atoms3-timecard-vein-gps-main.bin _site/firmware/
           cp alc-hub-atoms3-timecard-vein-gps-merged.bin _site/firmware/
           cp alc-hub-atoms3-timecard-vein-gps-app.bin _site/firmware/
+          cp alc-hub-c6-station-boot.bin _site/firmware/
+          cp alc-hub-c6-station-main.bin _site/firmware/
+          cp alc-hub-c6-station-merged.bin _site/firmware/
+          cp alc-hub-c6-station-app.bin _site/firmware/
           cp alc-hub-atoms3-alarm-boot.bin _site/firmware/
           cp alc-hub-atoms3-alarm-main.bin _site/firmware/
           cp alc-hub-atoms3-alarm-merged.bin _site/firmware/
@@ -967,10 +994,13 @@ jobs:
           # timecard / alarm と同じく **dev チャネルは出さない**
           sed "s/\"version\": \"[^\"]*\"/\"version\": \"${{ steps.version.outputs.nfc_version }}+$SHORT_SHA\"/" \
             docs/manifest-nfc.json > _site/manifest-nfc.json
+          # Station C6 (docs/station-c6.html)
+          sed "s/\"version\": \"[^\"]*\"/\"version\": \"${{ steps.version.outputs.c6_version }}+$SHORT_SHA\"/" \
+            docs/manifest-station-c6.json > _site/manifest-station-c6.json
           # Pages は max-age=600。path が毎回同じだとブラウザの HTTP キャッシュの古い bin を
           # 書くため、配布ごとに URL を変える (Refs ippoan/alc-app#436)
           sed -i 's#"path": "\(firmware/[^"]*\.bin\)"#"path": "\1?v='"$SHORT_SHA"'"#' _site/manifest*.json
-          cat _site/manifest.json _site/manifest-dev.json _site/manifest-wifi.json _site/manifest-atoms3-print.json _site/manifest-timecard.json _site/manifest-timecard-station.json _site/manifest-timecard-vein-r12-b.json _site/manifest-timecard-vein-gps.json _site/manifest-alarm.json _site/manifest-nfc.json
+          cat _site/manifest.json _site/manifest-dev.json _site/manifest-wifi.json _site/manifest-atoms3-print.json _site/manifest-timecard.json _site/manifest-timecard-station.json _site/manifest-timecard-vein-r12-b.json _site/manifest-timecard-vein-gps.json _site/manifest-alarm.json _site/manifest-nfc.json _site/manifest-station-c6.json
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3

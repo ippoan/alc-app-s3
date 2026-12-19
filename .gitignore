@@ -7,3 +7,7 @@ sdkconfig
 
 # ローカル書き込み・設定投入用 (Wi-Fi パスワード等の秘匿情報を含むためコミットしない)
 /local/
+
+# crates/c6-station のビルドが作る。vendor した components の絶対パスが入り、別の場所 (CI) では
+# 「path が無い」で cmake が落ちるのでコミットしない
+/components_esp32c6.lock

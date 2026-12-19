@@ -115,6 +115,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "alc-hub-c6-station"
+version = "0.1.0"
+dependencies = [
+ "alc-hub-ble",
+ "alc-hub-common",
+ "alc-hub-core",
+ "alc-hub-drivers",
+ "anyhow",
+ "embuild",
+ "esp-idf-svc",
+ "log",
+]
+
+[[package]]
 name = "alc-hub-common"
 version = "0.1.0"
 dependencies = [

@@ -215,6 +215,7 @@ partitions.csv を持ち、`ESP_IDF_SYS_ROOT_CRATE=<crate 名>` を付けてビ�
 |---|---|---|
 | [crates/atoms3-print](crates/atoms3-print) | AtomS3 + Atomic PoE Base | 印刷ブリッジ (PDF → プリンター 9100)、Refs #38 |
 | [crates/atoms3-timecard](crates/atoms3-timecard) | Atom VoiceS3R + Atomic PoE Base + Unit NFC | NFC タイムカード端末 (`kind=timecard` を WS uplink へ)、Refs #134 / #151 |
+| [crates/c6-station](crates/c6-station) | vein-base print_d (**ESP32-C6**) + Unit NFC | FC-1200・NFC・血圧計 (BLE) を USB で PC へ。riscv なので `cd crates/c6-station` してビルド |
 | [crates/atoms3-nfc](crates/atoms3-nfc) | AtomS3 Lite + Unit NFC | NFC ベンチ検証機。読み取りループは持たず `hub-drivers/src/nfc.rs` を呼ぶ (#146) |
 | [crates/atoms3-alarm](crates/atoms3-alarm) | Atom VoiceS3R (USB のみ) | 点呼端末の警告デバイス。**運行管理者 PC のブラウザ**の heartbeat が途切れたら鳴る (下記)、Refs #135 |
 
