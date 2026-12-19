@@ -1,0 +1,46 @@
+# Vein Station の ESP32-C6 版 (基板 vein-base `pcb/station_board` の print_d、箱は 3D 印刷 E)。
+#
+# ほかの機はすべて ESP32-S3 (xtensa)。本 crate だけ ESP32-C6 (riscv32imac) で、target / MCU は
+# 同じ階層の .cargo/config.toml が上書きする。**必ずこのディレクトリで**ビルドすること:
+#
+#   cd crates/c6-station && cargo build --release --locked
+[package]
+name = "alc-hub-c6-station"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "Vein Station の ESP32-C6 版 — FC-1200 (RS232)・Unit NFC・血圧計/体温計 (BLE) を USB 1 本で PC へ"
+
+[[bin]]
+name = "alc-hub-c6-station"
+harness = false
+
+[dependencies]
+alc-hub-ble = { path = "../hub-ble" }
+alc-hub-common = { path = "../hub-common" }
+alc-hub-core = { path = "../hub-core" }
+# speaker は付けない — 基板に音の部品が無い
+alc-hub-drivers = { path = "../hub-drivers", features = ["nfc"] }
+anyhow = "1"
+log = "0.4"
+esp-idf-svc = { version = "0.52", default-features = false, features = [
+    "native",
+    "std",
+    "alloc",
+    "binstart",
+] }
+
+[build-dependencies]
+embuild = "0.33"
+
+[package.metadata.esp-idf-sys]
+# 相対パスはワークスペースルート基準で解決される (esp-idf-sys の仕様)
+esp_idf_sdkconfig_defaults = "crates/c6-station/sdkconfig.defaults"
+
+# hub-drivers の ws_uplink がコンパイルに要る (本機は起こさない)。版はルートの宣言と揃える
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_websocket_client", version = "^1.5" }
+
+# NFC: components/ 配下に vendor した M5Unit-NFC 系 + nfc_shim (パスは crate 相対)
+[[package.metadata.esp-idf-sys.extra_components]]
+component_dirs = ["../../components"]

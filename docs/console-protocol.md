@@ -93,6 +93,7 @@ CoreS3 だけ (`crates/hub-core/src/board.rs`)。板種は起動後に変わら�
 | `timecard-station` | 同 `station` feature (Vein Station、LAN 無し) |
 | `timecard-vein` | 同 `vein` feature (`station` + 指静脈) |
 | `timecard-vein-gps` | 同 `vein-gps` feature (`vein` の PORT.A を Unit GPS にし、Unit NFC を中継基板の J6 (SDA=G38 / SCL=G39) へ移した版。NMEA を受けると `EVT GPS FIX …` / `EVT GPS NOFIX …` を出す) |
+| `timecard-c6` | Station C6 (`crates/c6-station`、ESP32-C6。Vein Station から指静脈と音を除いたもの) |
 | `alarm` | 警告デバイス |
 | `bp-station` | 測定台 |
 | `fp001s` | FP001S 端末 (`crates/fp001s-rp2354`) |

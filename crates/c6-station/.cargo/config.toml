@@ -1,0 +1,15 @@
+# 本 crate だけ ESP32-C6 (riscv)。**ルートの .cargo/config.toml (ESP32-S3) の上書き**なので、
+# この効き目を得るには `cd crates/c6-station` してから cargo を打つこと (cargo は cwd から上へ
+# config を探し、深い方が勝つ)。ルートへ書かないのは、ルートの config が全機種の CI キャッシュの
+# キーに入っているため。build-std と ESP_IDF_VERSION はルートのものがそのまま効く
+[build]
+target = "riscv32imac-esp-espidf"
+
+[target.riscv32imac-esp-espidf]
+linker = "ldproxy"
+runner = "espflash flash --monitor"
+rustflags = ["--cfg", "espidf_time64"]
+
+[env]
+MCU = "esp32c6"
+ESP_IDF_SYS_ROOT_CRATE = "alc-hub-c6-station"
