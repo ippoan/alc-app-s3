@@ -1034,7 +1034,7 @@ jobs:
             exit 0
           fi
           for target in timecard-station cores3 alarm; do
-            curl -fsS --max-time 15 -X POST "https://alc-recorder.m-tama-ramu.workers.dev/firmware-published" \
+            curl -fsS --max-time 15 -X POST "https://alc-recorder.ippoan.org/firmware-published" \
               -H "Authorization: Bearer $FIRMWARE_NOTIFY_TOKEN" \
               -H "Content-Type: application/json" \
               -d "{\"target\":\"$target\"}"
