@@ -1348,9 +1348,9 @@ mod tests {
     fn ws_subcommands() {
         assert_eq!(parse_line("WS STATUS", T), Ok(Some(HostCommand::WsStatus)));
         assert_eq!(
-            parse_line("ws url wss://alc-recorder-staging.m-tama-ramu.workers.dev/ws", T),
+            parse_line("ws url wss://alc-recorder-staging.ippoan.org/ws", T),
             Ok(Some(HostCommand::WsUrl {
-                url: "wss://alc-recorder-staging.m-tama-ramu.workers.dev/ws".into(),
+                url: "wss://alc-recorder-staging.ippoan.org/ws".into(),
             }))
         );
         assert_eq!(

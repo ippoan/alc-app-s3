@@ -95,5 +95,5 @@ pub const BACKLIGHT_IDLE_DIM_MS: u64 = 60_000;
 pub const AUTH_WORKER_URL_DEFAULT: &str = "https://auth.ippoan.org";
 
 /// cf-alc-recorder の既定 WS URL (`WS URL` コマンドで NVS 上書き可。
-/// staging は wss://alc-recorder-staging.m-tama-ramu.workers.dev/ws)
-pub const RECORDER_WS_URL_DEFAULT: &str = "wss://alc-recorder.m-tama-ramu.workers.dev/ws";
+/// staging は wss://alc-recorder-staging.ippoan.org/ws)
+pub const RECORDER_WS_URL_DEFAULT: &str = "wss://alc-recorder.ippoan.org/ws";
