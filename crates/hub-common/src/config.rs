@@ -94,6 +94,5 @@ pub const BACKLIGHT_IDLE_DIM_MS: u64 = 60_000;
 /// `AUTH SET` で注入する (role は host 側で `device-hub` を指定)
 pub const AUTH_WORKER_URL_DEFAULT: &str = "https://auth.ippoan.org";
 
-/// cf-alc-recorder の既定 WS URL (`WS URL` コマンドで NVS 上書き可。
-/// staging は wss://alc-recorder-staging.ippoan.org/ws)
+/// cf-alc-recorder の既定 WS URL (`WS URL` コマンドで NVS 上書き可)
 pub const RECORDER_WS_URL_DEFAULT: &str = "wss://alc-recorder.ippoan.org/ws";
