@@ -1110,8 +1110,10 @@ struct MnLicOut {
     sent: i32,
     p2: i32,
     reads: i32,
+    done: i32,
     expiry: [u8; 8],
     number: [u8; 16],
+    got: [[u8; 8]; 3],
 }
 
 #[cfg(feature = "hce-probe")]
@@ -1213,8 +1215,9 @@ pub mod mnlic_pin {
 /// マイナ免許証を読む試験 (ippoan/alc-app#1250)。
 ///
 /// 送る命令は shim の中に固定。番号を預かっていなければ「免許の有無」「暗証番号の設定の有無」「残り回数」だけを読み、
-/// 預かっていれば ([`mnlic_pin`]) 照合を 1 回だけ送って有効期間の末日と免許情報記録番号を読む。出力は
-/// `EVT NFC_MNLIC` と、読めたときの `RMNLIC EXP <末日>` / `RMNLIC NO <番号>` だけ (println)。番号・PUPI・ATQB と応答の生バイトは出さない。
+/// 預かっていれば ([`mnlic_pin`]) 照合を 1 回だけ送って有効期間の末日・免許情報記録番号・免許の年月日を読む。
+/// 出力は `EVT NFC_MNLIC` と、読めたときの `RMNLIC EXP <末日>` / `RMNLIC NO <番号>` /
+/// `RMNLIC GOT <二・小・原> <他> <二種>` だけ (println)。番号・PUPI・ATQB と応答の生バイトは出さない。
 ///
 /// 打つのは **Type-B だけに応答するカード**と分かってから。この 1 回で F か A が応答したら打たない
 /// (携帯を Type-B で活性化すると FeliCa が数秒黙る)。従来の免許証は途中で落ちても数周で読めるので、
@@ -1323,6 +1326,16 @@ impl MnLicProbe {
             }
             crate::console::wipe(value);
         }
+        // 途中で切れたときの「-」を「無い」と読まれないよう、最後までたどれたときだけ出す
+        if out.done != 0 {
+            let text = |v: &[u8; 8]| {
+                let len = v.iter().position(|&b| b == 0).unwrap_or(v.len());
+                String::from_utf8_lossy(&v[..len]).into_owned()
+            };
+            let [a, b, c] = &out.got;
+            println!("RMNLIC GOT {} {} {}", text(a), text(b), text(c));
+        }
+        out.got.iter_mut().for_each(|v| crate::console::wipe(v));
         true
     }
 }

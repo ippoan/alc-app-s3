@@ -862,8 +862,8 @@ extern "C" int nfc_shim_relay_transceive(const uint8_t* cmd, int cmd_len, uint8_
 // ===== マイナ免許証の試験 (試験版だけが呼ぶ、ippoan/alc-app#1250) =====
 // 警察庁の公開仕様「免許情報記録個人番号カードの仕様」(V010 別紙3・別添3-1)。
 //  - 番号が無いとき: 暗証番号なしで読める WEF01 (暗証番号の設定の有無) と、照合の残り回数を読む
-//  - 番号が在るとき: **10 回残っているときだけ照合を 1 回**送り、WEF02 から有効期間の末日 (C5) と
-//    免許情報記録番号 (E7) だけを取り出す
+//  - 番号が在るとき: **10 回残っているときだけ照合を 1 回**送り、WEF02 から有効期間の末日 (C5)、
+//    免許情報記録番号 (E7)、免許の年月日 (E9 二・小・原 / EA 他 / EB 二種) だけを取り出す
 // **送る命令はここに固定する。** 呼び出し元から APDU を受け取らない。照合を送る所は
 // mnlic_verify_once の 1 か所だけで、番号は送る直前に take_pin で取り出す (呼び出し元の控えは
 // そこで消える)。失敗しても打ち直さない (間違えると試行回数が減り、閉塞する)
@@ -983,14 +983,18 @@ struct MnlicOut {
     int32_t sent;  // 照合を送ったか
     int32_t p2;    // 残り回数を返した P2 (0x86 / 0x80、0=どちらも返さない)
     int32_t reads;  // WEF02 を読んだ回数
+    int32_t done;   // WEF02 を EB (か、それより後のタグ) までたどり終えたか
     char expiry[8];
     char number[16];
+    char got[3][8];  // E9 / EA / EB。数字 7 桁か "*******"、空か項目なしは "-"、ほかの形は "?"
 };
 
-// WEF02 の TLV を順にたどり、C5 (有効期間の末日、数字 7 桁) と E7 (免許情報記録番号、数字 12 桁) を写す。
+// WEF02 の TLV を順にたどり、C5 (有効期間の末日、数字 7 桁)、E7 (免許情報記録番号、数字 12 桁)、
+// E9〜EB (免許の年月日) を写す。
 // 間にある条件・備考・欠字は長さが決まっていないので、位置は決め打ちしない。目的でない値は
-// 長さの分だけ飛ばす (次の見出しが窓に入っていれば読み直さない)。タグは昇順なので、E7 で止まるか、
-// それより後のタグに当たったら終える — 写真などは読みに行かない。0 = 両方見つかった、-9 = 足りない
+// 長さの分だけ飛ばす (次の見出しが窓に入っていれば読み直さない)。タグは昇順なので、EB で止まるか、
+// それより後のタグに当たったら終える — 免許の種類や写真は読みに行かない。
+// 0 = C5 と E7 が見つかった (年月日の有無は問わない)、-9 = 足りない
 int mnlic_read_wef02(m5::nfc::isodep::IsoDEP& dep, uint8_t (&win)[kMnlicChunk + 2], MnlicOut& out)
 {
     size_t base = 0, have = 0;  // 窓にある範囲 [base, base + have)
@@ -1018,10 +1022,19 @@ int mnlic_read_wef02(m5::nfc::isodep::IsoDEP& dep, uint8_t (&win)[kMnlicChunk + 
     };
     const auto digits = [&](const size_t at, const size_t len, char* to) {
         const uint8_t* p = win + (at - base);
-        if (std::all_of(p, p + len, [](uint8_t c) { return c >= '0' && c <= '9'; })) {
+        const bool ok    = std::all_of(p, p + len, [](uint8_t c) { return c >= '0' && c <= '9'; });
+        if (ok) {
             std::memcpy(to, p, len);
         }
+        return ok;
     };
+    const auto finish = [&]() {
+        out.done = 1;
+        return (out.expiry[0] && out.number[0]) ? 0 : -9;
+    };
+    for (auto& g : out.got) {
+        g[0] = '-';
+    }
 
     size_t pos = 0;
     for (;;) {
@@ -1032,7 +1045,10 @@ int mnlic_read_wef02(m5::nfc::isodep::IsoDEP& dep, uint8_t (&win)[kMnlicChunk + 
         const uint8_t tag = win[pos - base];
         size_t len        = win[pos - base + 1];
         size_t head       = 2;
-        if (tag < 0xC1 || tag > 0xE7) {
+        if (tag >= 0xEC || tag == 0x01) {
+            return finish();  // 0x01 は 2 バイトのタグ (0x100〜) の先頭
+        }
+        if (tag < 0xC1) {
             return -9;
         }
         if (len == 0x82) {
@@ -1055,8 +1071,24 @@ int mnlic_read_wef02(m5::nfc::isodep::IsoDEP& dep, uint8_t (&win)[kMnlicChunk + 
             }
             digits(pos + head, len, tag == 0xC5 ? out.expiry : out.number);
         }
-        if (tag == 0xE7) {
-            return (out.expiry[0] && out.number[0]) ? 0 : -9;
+        if (tag >= 0xE9 && len != 0) {
+            char* to = out.got[tag - 0xE9];
+            to[0]    = '?';
+            if (len == 7) {
+                rc = need(pos, head + len);
+                if (rc != 0) {
+                    return rc;
+                }
+                if (!digits(pos + head, len, to)) {
+                    const uint8_t* p = win + (pos + head - base);
+                    if (std::all_of(p, p + len, [](uint8_t c) { return c == '*'; })) {
+                        std::memcpy(to, p, len);  // 取得年月日が不明
+                    }
+                }
+            }
+        }
+        if (tag == 0xEB) {
+            return finish();
         }
         pos += head + len;
     }
