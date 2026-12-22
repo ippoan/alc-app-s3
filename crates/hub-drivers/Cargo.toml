@@ -19,6 +19,9 @@ speaker = []
 vein = ["speaker"]
 # Unit GPS の UART 読み (Vein Base の PORT.A、ippoan/alc-app#514)。gps.rs
 gps = []
+# Unit NFC で携帯 (HCE) に問いを送り、署名つきの答えを `EVT PHONE` で出す (nfc.rs の `phone`、
+# ippoan/alc-app#1250)。`DEVICE` の CAPS に `HCE` が付く
+hce = ["nfc"]
 
 [dependencies]
 alc-hub-core = { path = "../hub-core" }

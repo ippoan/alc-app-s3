@@ -30,6 +30,7 @@ pub mod nfc_tap;
 pub mod nfca_uid;
 pub mod ota_image;
 pub mod pairing;
+pub mod phone_hce;
 pub mod printer;
 pub mod protocol;
 pub mod pwalog;

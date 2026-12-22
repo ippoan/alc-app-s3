@@ -87,11 +87,12 @@ int nfc_shim_isodep_a_open(uint8_t* out_ats, int ats_cap);
 /**
  * open 中のセッションで APDU を 1 往復。cmd の中身は呼び出し元 (Rust) が組む
  * (AID 等プロトコル固有のバイト列を C++ 側に置かない方針は上と同じ)。
+ * fwt_ms: 応答待ち。カード (車検証) は 50、携帯の HCE は OS がアプリを起こすので長くする。
  * 戻り値: >=0 受信バイト数 (SW1SW2 込み), -1 引数不正 / 未初期化,
  *   -5 送受信失敗 (セッションは内部で close 済み), -7 セッション無し
  *   (未 open、または open から 1500ms を超えたので閉じた)
  */
-int nfc_shim_isodep_a_transceive(const uint8_t* cmd, int cmd_len, uint8_t* out, int out_cap);
+int nfc_shim_isodep_a_transceive(const uint8_t* cmd, int cmd_len, uint8_t* out, int out_cap, uint32_t fwt_ms);
 
 /**
  * DESELECT/HLTA → reset_rf_field。open していなければ何もしない。戻り値: 0 (常に。冪等)

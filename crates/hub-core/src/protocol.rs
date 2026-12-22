@@ -289,6 +289,12 @@ pub enum HostCommand {
     /// 本番の口 (`VEIN ENROLL <id>` / `VEIN IDENTIFY` / `VEIN SYNC WRITE|CLEAR …`、
     /// ippoan/alc-app#436 の M-b)。id は 10〜100 (2〜9 は試験用)。**`SYNC WRITE` は生体データを持つので Debug は大きさだけ**
     Vein(crate::vein::Command),
+    /// `HCE VALUE <16 桁> <残り秒>` — 携帯 (HCE) への問いに使う値。RAM だけに持ち、残り秒で捨てる
+    /// (`vein-gps` だけ、ippoan/alc-app#1250)
+    HceValue {
+        value: crate::phone_hce::Value,
+        secs: u16,
+    },
 }
 
 /// `VEIN TEST …` の本体 (`TEST` の後ろ)
@@ -793,6 +799,20 @@ pub fn parse_line(line: &str, default_qr_timeout_ms: u64) -> Result<Option<HostC
             },
             _ => return Err("ERR VEIN: CAPTURE|SAY|FINGER?|CANCEL|ENROLL|IDENTIFY|VERIFY|SYNC|SECURITY|AUTO|TEST が必要です".into()),
         },
+        // 携帯 (HCE) への問いに使う値 (`vein-gps`、ippoan/alc-app#1250)。応答に中身を載せない
+        "HCE" => {
+            let args: Vec<&str> = it.by_ref().collect();
+            let parsed = match args.as_slice() {
+                [sub, value, secs] if sub.eq_ignore_ascii_case("VALUE") => {
+                    crate::phone_hce::Value::parse(value).zip(crate::phone_hce::parse_secs(secs))
+                }
+                _ => None,
+            };
+            match parsed {
+                Some((value, secs)) => HostCommand::HceValue { value, secs },
+                None => return Err("ERR HCE VALUE".into()),
+            }
+        }
         // `PAIR` または `BLE PAIR`
         "PAIR" => HostCommand::BlePair,
         "BLE" => match it.next().map(|s| s.to_ascii_uppercase()).as_deref() {
@@ -1873,6 +1893,42 @@ mod tests {
             parse_line("VEIN CANCEL NOW", T),
             Err("ERR VEIN: CANCEL に引数は要りません".into())
         );
+    }
+
+    #[test]
+    fn hce_value_parse() {
+        let value = crate::phone_hce::Value::parse("0123456789abcdef").unwrap();
+        for (line, secs) in [
+            ("HCE VALUE 0123456789abcdef 1", 1),
+            ("hce value 0123456789abcdef 300", 300),
+        ] {
+            assert_eq!(
+                parse_line(line, T),
+                Ok(Some(HostCommand::HceValue { value, secs }))
+            );
+        }
+        for bad in [
+            "HCE",
+            "HCE VALUE",
+            "HCE VALUE 0123456789abcdef",
+            "HCE VALUE 0123456789abcdef 60 1",
+            "HCE OTHER 0123456789abcdef 60",
+            // 桁違い・大文字・秒の範囲外
+            "HCE VALUE 0123456789abcde 60",
+            "HCE VALUE 0123456789abcdef0 60",
+            "HCE VALUE 0123456789ABCDEF 60",
+            "HCE VALUE 0123456789abcdef 0",
+            "HCE VALUE 0123456789abcdef 301",
+        ] {
+            // 応答に受け取った中身を載せない
+            assert_eq!(parse_line(bad, T), Err("ERR HCE VALUE".into()), "{bad}");
+        }
+    }
+
+    #[test]
+    fn hce_value_is_not_in_debug_output() {
+        let cmd = parse_line("HCE VALUE 0123456789abcdef 60", T).unwrap().unwrap();
+        assert!(!format!("{cmd:?}").contains("0123"));
     }
 
     #[test]
