@@ -102,7 +102,7 @@ fn handle_line(
 ) {
     // 携帯との APDU の中継 (試験版)。中身を他の処理やログへ渡さないよう、解析より前で受ける
     #[cfg(feature = "hce-probe")]
-    if alc_hub_drivers::nfc::relay::on_line(line) {
+    if alc_hub_drivers::nfc::mnlic_pin::on_line(line) || alc_hub_drivers::nfc::relay::on_line(line) {
         return;
     }
 

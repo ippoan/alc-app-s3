@@ -347,6 +347,9 @@ pub fn start_stall_watch() -> Result<()> {
         .stack_size(4 * 1024)
         .spawn(|| loop {
             FreeRtos::delay_ms(1000);
+            // 読み取りの周が止まっていても、預かった番号を期限で消す
+            #[cfg(feature = "hce-probe")]
+            mnlic_pin::expire();
             let last = LAST_LOOP_S.load(Ordering::Relaxed);
             if alc_hub_common::wdt::ui_paused() {
                 if last != 0 {
@@ -1093,15 +1096,122 @@ impl HceProbe {
     }
 }
 
+/// `nfc_shim_mnlic_probe` の結果 (shim の `MnlicOut` と同じ並び)
 #[cfg(feature = "hce-probe")]
-extern "C" {
-    fn nfc_shim_mnlic_probe(out: *mut i32) -> i32;
+#[repr(C)]
+#[derive(Default)]
+struct MnLicOut {
+    step: i32,
+    pin: i32,
+    left: i32,
+    fwi: i32,
+    open_ms: i32,
+    total_ms: i32,
+    sent: i32,
+    expiry: [u8; 8],
 }
 
-/// マイナ免許証の「免許の有無」と「暗証番号の設定の有無」だけを読む試験 (ippoan/alc-app#1250)。
+#[cfg(feature = "hce-probe")]
+extern "C" {
+    fn nfc_shim_mnlic_probe(
+        out: *mut MnLicOut,
+        take_pin: Option<extern "C" fn(*mut u8) -> i32>,
+    ) -> i32;
+}
+
+/// マイナ免許証の暗証番号を 1 回分だけ RAM に預かる (試験版、ippoan/alc-app#1250)。
 ///
-/// 送る命令は shim の中の 3 つに固定 (暗証番号は送らない)。出力は `EVT NFC_MNLIC` の println 1 行だけで、
-/// PUPI・ATQB と応答の生バイトは出さない。
+/// `NFC MNLIC PIN <4 桁>` で受け、[`TTL_MS`] で消す。照合を送る直前に [`take`] が取り出して消すので、
+/// 成否に関係なく 1 回しか使えない。保存・ログ・画面には出さず、形が違う行は中身を出さず `ERR` だけ返す
+#[cfg(feature = "hce-probe")]
+pub mod mnlic_pin {
+    use std::sync::{Mutex, MutexGuard};
+
+    use super::now_ms;
+    use crate::console::wipe;
+
+    /// 預かる時間
+    const TTL_MS: u64 = 60_000;
+
+    struct Slot {
+        digits: [u8; 4],
+        /// 消す時刻 (起動からの ms)。0 = 預かっていない
+        until: u64,
+    }
+
+    static SLOT: Mutex<Slot> = Mutex::new(Slot { digits: [0; 4], until: 0 });
+
+    impl Slot {
+        fn clear(&mut self) {
+            wipe(&mut self.digits);
+            self.until = 0;
+        }
+
+        fn live(&self) -> bool {
+            self.until != 0 && now_ms() < self.until
+        }
+    }
+
+    fn slot() -> MutexGuard<'static, Slot> {
+        SLOT.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// コンソールの 1 行。`MNLIC` を含む行は、打ち間違いも含めてここで受け切る
+    /// (他の解析へ渡すと中身が応答やログに出うる)
+    pub fn on_line(line: &str) -> bool {
+        if !line.as_bytes().windows(5).any(|w| w.eq_ignore_ascii_case(b"MNLIC")) {
+            return false;
+        }
+        let mut s = slot();
+        s.clear();
+        let reply = match line.strip_prefix("NFC MNLIC PIN ").map(str::as_bytes) {
+            Some(d) if d.len() == 4 && d.iter().all(u8::is_ascii_digit) => {
+                s.digits.copy_from_slice(d);
+                s.until = now_ms() + TTL_MS;
+                "OK NFC MNLIC PIN"
+            }
+            None if line == "NFC MNLIC CLEAR" => "OK NFC MNLIC CLEAR",
+            _ => "ERR",
+        };
+        drop(s);
+        println!("{reply}");
+        true
+    }
+
+    pub(super) fn armed() -> bool {
+        slot().live()
+    }
+
+    pub(super) fn clear() {
+        slot().clear();
+    }
+
+    /// 期限が過ぎていたら消す (見張りのスレッドが 1 秒ごとに呼ぶ)
+    pub(super) fn expire() {
+        let mut s = slot();
+        if s.until != 0 && !s.live() {
+            s.clear();
+        }
+    }
+
+    /// 照合を送る直前に shim が 1 回だけ呼ぶ。`out` へ 4 桁を写し、こちらの控えは必ず消す
+    pub(super) extern "C" fn take(out: *mut u8) -> i32 {
+        let mut s = slot();
+        let live = s.live();
+        if live {
+            // SAFETY: shim が 4 バイト分の書き込み先を渡す
+            unsafe { std::ptr::copy_nonoverlapping(s.digits.as_ptr(), out, 4) };
+        }
+        s.clear();
+        i32::from(live)
+    }
+}
+
+/// マイナ免許証を読む試験 (ippoan/alc-app#1250)。
+///
+/// 送る命令は shim の中に固定。番号を預かっていなければ「免許の有無」と「暗証番号の設定の有無」だけを読み、
+/// 預かっていれば ([`mnlic_pin`]) 照合を 1 回だけ送って有効期間の末日を読む。出力は `EVT NFC_MNLIC` と、
+/// 読めたときの `RMNLIC EXP <末日>` だけ (println)。番号・PUPI・ATQB と応答の生バイトは出さない。
 ///
 /// 打つのは **Type-B だけに応答するカード**と分かってから。この 1 回で F か A が応答したら打たない
 /// (携帯を Type-B で活性化すると FeliCa が数秒黙る)。従来の免許証は途中で落ちても数周で読めるので、
@@ -1176,19 +1286,36 @@ impl MnLicProbe {
         }
         self.tries += 1;
 
-        let mut out = [0i32; 5];
-        let rc = unsafe { nfc_shim_mnlic_probe(out.as_mut_ptr()) };
-        let [step, pin, fwi, open_ms, total_ms] = out;
-        self.done = rc == 0;
+        let armed = mnlic_pin::armed();
+        let mut out = MnLicOut::default();
+        let take: Option<extern "C" fn(*mut u8) -> i32> =
+            if armed { Some(mnlic_pin::take) } else { None };
+        let rc = unsafe { nfc_shim_mnlic_probe(&mut out, take) };
+        // 照合を送る前の通信の失敗 (-2〜-8) だけは番号を残し、置き直しか 2 回目で使えるようにする。
+        // それ以外 (送った・設定なし・残り 10 回でない・別のカード) は消して、この 1 回を終える
+        let spent = armed && (out.sent != 0 || rc >= 0 || rc <= -9);
+        if spent {
+            mnlic_pin::clear();
+        }
+        self.done = rc == 0 || spent;
         self.last_at = now_ms();
-        let step = ["open", "ap", "ef", "read"].get(step as usize).copied().unwrap_or("-");
+        let MnLicOut { step, pin, left, fwi, open_ms, total_ms, .. } = out;
+        let step = ["open", "ap", "ef", "read", "left", "verify", "ef2", "read2"]
+            .get(step as usize)
+            .copied()
+            .unwrap_or("-");
         let rc = if rc > 0 { format!("sw{rc:04X}") } else { rc.to_string() };
         let or_dash = |v: i32| if v < 0 { "-".to_string() } else { v.to_string() };
         println!(
-            "EVT NFC_MNLIC step={step} rc={rc} pin={} fwi={} open_ms={open_ms} total_ms={total_ms}",
+            "EVT NFC_MNLIC step={step} rc={rc} pin={} left={} fwi={} open_ms={open_ms} total_ms={total_ms}",
             or_dash(pin),
+            or_dash(left),
             or_dash(fwi)
         );
+        let digits = out.expiry.iter().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            println!("RMNLIC EXP {}", String::from_utf8_lossy(&out.expiry[..digits]));
+        }
         true
     }
 }

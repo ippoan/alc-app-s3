@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -858,18 +859,52 @@ extern "C" int nfc_shim_relay_transceive(const uint8_t* cmd, int cmd_len, uint8_
     return static_cast<int>(rx_len);
 }
 
-// ===== マイナ免許証の「免許の有無」と「暗証番号の設定の有無」 (試験版だけが呼ぶ) =====
-// 警察庁の公開仕様「免許情報記録個人番号カードの仕様」(V010 別紙3)。暗証番号なしで読める WEF01 だけを読む。
-// **送る命令は下の 3 つに固定する。** 呼び出し元から APDU を受け取らない — 照合 (暗証番号) の命令を
-// 送る経路を作らないため (間違えると試行回数が減り、閉塞する)
+// ===== マイナ免許証の試験 (試験版だけが呼ぶ、ippoan/alc-app#1250) =====
+// 警察庁の公開仕様「免許情報記録個人番号カードの仕様」(V010 別紙3・別添3-1)。
+//  - 番号が無いとき: 暗証番号なしで読める WEF01 (暗証番号の設定の有無) だけを読む
+//  - 番号が在るとき: 続けて残り回数を見て、**10 回残っているときだけ照合を 1 回**送り、
+//    WEF02 の先頭 64 バイトから有効期間の末日 (C5) だけを取り出す
+// **送る命令はここに固定する。** 呼び出し元から APDU を受け取らない。照合を送る所は
+// mnlic_verify_once の 1 か所だけで、番号は送る直前に take_pin で取り出す (呼び出し元の控えは
+// そこで消える)。失敗しても打ち直さない (間違えると試行回数が減り、閉塞する)
 namespace {
 
 constexpr uint8_t kMnlicSelectAp[] = {0x00, 0xA4, 0x04, 0x0C, 0x10, 0xA0, 0x00, 0x00, 0x02, 0x31, 0x06,
                                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 constexpr uint8_t kMnlicSelectWef01[] = {0x00, 0xA4, 0x02, 0x0C, 0x02, 0x00, 0x1A};
 constexpr uint8_t kMnlicReadWef01[]   = {0x00, 0xB0, 0x00, 0x00, 0x03};
+// ボディなしの VERIFY = 残り回数の問い合わせ (回数は減らない)
+constexpr uint8_t kMnlicTriesLeft[]   = {0x00, 0x20, 0x00, 0x82};
+constexpr uint8_t kMnlicSelectWef02[] = {0x00, 0xA4, 0x02, 0x0C, 0x02, 0x00, 0x1B};
+constexpr uint8_t kMnlicReadWef02[]   = {0x00, 0xB0, 0x00, 0x00, 0x40};
 
 RelayLayer g_mnlic_layer;
+
+void mnlic_wipe(void* p, size_t n)
+{
+    volatile uint8_t* v = static_cast<volatile uint8_t*>(p);
+    while (n--) {
+        *v++ = 0;
+    }
+}
+
+// 送受信の途中でライブラリが作った写しを潰す: 使い終わった stack と、返却済みの小さい heap
+// (I2C の送信は 1 回ごとに std::vector へ写す)。heap は同じ大きさを取り直して 0 にする
+__attribute__((noinline)) void mnlic_scrub()
+{
+    uint8_t stack[2048];
+    mnlic_wipe(stack, sizeof(stack));
+    void* heap[32];
+    for (auto& h : heap) {
+        h = std::malloc(12);
+        if (h) {
+            mnlic_wipe(h, 12);
+        }
+    }
+    for (auto& h : heap) {
+        std::free(h);
+    }
+}
 
 // WUPB → ATTRIB。NFCLayerB::select() は ATQB をログに出すので使わない。0 = 成功
 int mnlic_open(m5::nfc::b::PICC& picc, const uint32_t budget_end)
@@ -894,20 +929,160 @@ int mnlic_open(m5::nfc::b::PICC& picc, const uint32_t budget_end)
     return (g_nfc_b->transceive(rx, rx_len, cmd, sizeof(cmd), 300U) && rx_len) ? 0 : -3;
 }
 
+// 1 往復。0 = 9000、>0 = それ以外の SW、-5 送受信失敗、-8 持ち時間切れ、-9 応答が短い。
+// transceiveAPDU は 61xx / 6Cxx で命令を自分で足すので使わない。再送もしない (max_retries=0)
+int mnlic_send(m5::nfc::isodep::IsoDEP& dep, const uint8_t* cmd, const uint16_t cmd_len, uint8_t* rx, uint16_t& rx_len,
+               const uint32_t fwt_ms = 500U)
+{
+    const m5::nfc::isodep::policy_t policy{fwt_ms, /*wtx_max_ms=*/5000U, /*max_retries=*/0};
+    if (!dep.transceiveINF(rx, rx_len, cmd, cmd_len, nullptr, &policy)) {
+        return g_mnlic_layer.expired() ? -8 : -5;
+    }
+    if (rx_len < 2) {
+        return -9;
+    }
+    const int sw = (rx[rx_len - 2] << 8) | rx[rx_len - 1];
+    return sw == 0x9000 ? 0 : sw;
+}
+
+// 照合を 1 回だけ送る。番号が無い (期限切れ) なら送らずに -10。
+// 応答を取り損ねると成否が分からないまま 1 回使うので、待ちはカードの FWT より長く取る
+int mnlic_verify_once(m5::nfc::isodep::IsoDEP& dep, const uint8_t fwi, int (*take_pin)(uint8_t*), int32_t& sent)
+{
+    uint8_t cmd[9] = {0x00, 0x20, 0x00, 0x82, 0x04};
+    if (!take_pin(cmd + 5)) {
+        return -10;
+    }
+    sent = 1;
+    uint8_t rx[16]{};
+    uint16_t rx_len = sizeof(rx);
+    g_mnlic_layer.start(*g_nfc_b, 6000U);
+    const int rc = mnlic_send(dep, cmd, sizeof(cmd), rx, rx_len,
+                              std::max<uint32_t>(500U, m5::nfc::isodep::fwi_to_ms(fwi, 13.56e6f) + 100U));
+    mnlic_wipe(cmd, sizeof(cmd));
+    return rc;
+}
+
+// WEF02 の先頭から C5 (有効期間の末日、元号 + YYMMDD の数字) を探して写す
+bool mnlic_find_expiry(const uint8_t* p, const size_t n, char out[8])
+{
+    size_t i = 0;
+    while (i + 2 <= n) {
+        const uint8_t tag = p[i++];
+        size_t len        = p[i++];
+        if (tag < 0xC1) {
+            return false;  // 2 バイトのタグ (0x100〜) か壊れたデータ。C5 はその前にある
+        }
+        if (len == 0x82) {
+            if (i + 2 > n) {
+                return false;
+            }
+            len = static_cast<size_t>(p[i] << 8) | p[i + 1];
+            i += 2;
+        } else if (len & 0x80) {
+            return false;
+        }
+        if (len > n - i) {
+            return false;
+        }
+        if (tag == 0xC5) {
+            if (len != 7 || !std::all_of(p + i, p + i + len, [](uint8_t c) { return c >= '0' && c <= '9'; })) {
+                return false;
+            }
+            std::memcpy(out, p + i, len);
+            out[len] = 0;
+            return true;
+        }
+        i += len;
+    }
+    return false;
+}
+
+struct MnlicOut {
+    int32_t step;  // 止まった所: 0=open 1=ap 2=ef 3=read 4=left 5=verify 6=ef2 7=read2
+    int32_t pin;   // 1=設定あり 0=設定なし -1=不明
+    int32_t left;  // 照合の残り回数 (-1=不明)
+    int32_t fwi;   // ATQB の値 (-1=不明)
+    int32_t open_ms;
+    int32_t total_ms;
+    int32_t sent;  // 照合を送ったか
+    char expiry[8];
+};
+
+int mnlic_run(m5::nfc::isodep::IsoDEP& dep, MnlicOut& out, int (*take_pin)(uint8_t*))
+{
+    uint8_t rx[80]{};
+    uint16_t rx_len = 0;
+    const auto send = [&](const int32_t step, const uint8_t* cmd, const uint16_t len) {
+        out.step = step;
+        rx_len   = sizeof(rx);
+        return mnlic_send(dep, cmd, len, rx, rx_len);
+    };
+
+    g_mnlic_layer.start(*g_nfc_b, 1500U);
+    int rc = send(1, kMnlicSelectAp, sizeof(kMnlicSelectAp));
+    if (rc == 0) {
+        rc = send(2, kMnlicSelectWef01, sizeof(kMnlicSelectWef01));
+    }
+    if (rc == 0) {
+        rc = send(3, kMnlicReadWef01, sizeof(kMnlicReadWef01));
+    }
+    if (rc != 0) {
+        return rc;
+    }
+    if (rx_len != 5 || rx[0] != 0xC1 || rx[1] != 0x01) {
+        return -9;
+    }
+    out.pin = rx[2] & 0x01;
+    if (take_pin == nullptr || out.pin != 1) {
+        return 0;
+    }
+
+    g_mnlic_layer.start(*g_nfc_b, 1500U);
+    rc = send(4, kMnlicTriesLeft, sizeof(kMnlicTriesLeft));
+    if (rc > 0 && (rc & 0xFFF0) == 0x63C0) {
+        out.left = rc & 0x0F;
+    }
+    if (rc != 0x63CA) {
+        return rc == 0 ? 0x9000 : rc;  // 残り 10 回でなければ送らない
+    }
+
+    rc = mnlic_verify_once(dep, static_cast<uint8_t>(out.fwi), take_pin, out.sent);
+    mnlic_scrub();
+    if (rc == -10) {
+        return rc;
+    }
+    out.step = 5;
+    if (rc != 0) {
+        out.left = (rc > 0 && (rc & 0xFFF0) == 0x63C0) ? (rc & 0x0F) : -1;
+        return rc;
+    }
+
+    g_mnlic_layer.start(*g_nfc_b, 2000U);
+    rc = send(6, kMnlicSelectWef02, sizeof(kMnlicSelectWef02));
+    if (rc == 0) {
+        rc = send(7, kMnlicReadWef02, sizeof(kMnlicReadWef02));
+    }
+    if (rc == 0 && !mnlic_find_expiry(rx, rx_len - 2U, out.expiry)) {
+        rc = -9;
+    }
+    mnlic_wipe(rx, sizeof(rx));
+    mnlic_scrub();
+    return rc;
+}
+
 }  // namespace
 
-// out = {step, pin, fwi, open_ms, total_ms}。step は 0=open 1=ap 2=ef 3=read (止まった所)、
-// pin は 1=設定あり 0=設定なし -1=不明、fwi は ATQB の値 (不明は -1)。
-// 戻り値: 0=読めた, >0=カードが返した SW (9000 以外), -1 未初期化, -2 カード無し, -3 ATTRIB 失敗,
-//   -4 ISO14443-4 非対応, -5 送受信失敗, -8 持ち時間切れ, -9 応答の形が違う
-extern "C" int nfc_shim_mnlic_probe(int32_t out[5])
+// take_pin: NULL なら WEF01 まで。照合の直前に 1 回だけ呼び、4 桁を書いて 1 を返す (無ければ 0)。
+// 戻り値: 0=最後まで読めた, >0=カードが返した SW, -1 未初期化, -2 カード無し, -3 ATTRIB 失敗,
+//   -4 ISO14443-4 非対応, -5 送受信失敗, -8 持ち時間切れ, -9 応答の形が違う, -10 番号の期限切れ
+extern "C" int nfc_shim_mnlic_probe(MnlicOut* out, int (*take_pin)(uint8_t*))
 {
     if (out == nullptr) {
         return -1;
     }
-    out[0] = 0;
-    out[1] = out[2] = -1;
-    out[3] = out[4] = 0;
+    *out     = {};
+    out->pin = out->left = out->fwi = -1;
     if (!g_ready) {
         return -1;
     }
@@ -915,55 +1090,24 @@ extern "C" int nfc_shim_mnlic_probe(int32_t out[5])
     g_units.update();
     ensure_mode(m5::nfc::NFC::B);
 
-    const uint32_t t0 = m5::utility::millis();
+    const uint32_t t0  = m5::utility::millis();
+    const auto elapsed = [t0]() {
+        return static_cast<int32_t>(static_cast<uint32_t>(m5::utility::millis()) - t0);
+    };
     m5::nfc::b::PICC picc{};
     int rc = mnlic_open(picc, t0 + 100U);
     if (rc != -2) {
-        out[2] = (picc.protocol[2] >> 4) & 0x0F;
+        out->fwi = (picc.protocol[2] >> 4) & 0x0F;
     }
-    out[3] = out[4] = static_cast<int32_t>(static_cast<uint32_t>(m5::utility::millis()) - t0);
+    out->open_ms = out->total_ms = elapsed();
 
     if (rc == 0) {
         m5::nfc::isodep::config_t cfg{};
         cfg.fsc              = picc.maximumFrameLength();
         cfg.pcd_max_frame_tx = cfg.pcd_max_frame_rx = m5::nfc::isodep::MAX_FRAME_SIZE;
-        g_mnlic_layer.start(*g_nfc_b, 1500U);
         m5::nfc::isodep::IsoDEP dep{g_mnlic_layer, cfg};
-        const m5::nfc::isodep::policy_t policy{/*fwt_ms=*/500U, /*wtx_max_ms=*/1500U, /*max_retries=*/0};
-
-        const struct {
-            const uint8_t* cmd;
-            uint16_t len;
-        } steps[] = {{kMnlicSelectAp, sizeof(kMnlicSelectAp)},
-                     {kMnlicSelectWef01, sizeof(kMnlicSelectWef01)},
-                     {kMnlicReadWef01, sizeof(kMnlicReadWef01)}};
-        for (const auto& s : steps) {
-            ++out[0];
-            uint8_t rx[64]{};
-            uint16_t rx_len = sizeof(rx);
-            // transceiveAPDU は 61xx / 6Cxx で命令を自分で足すので使わない
-            if (!dep.transceiveINF(rx, rx_len, s.cmd, s.len, nullptr, &policy)) {
-                rc = g_mnlic_layer.expired() ? -8 : -5;
-                break;
-            }
-            if (rx_len < 2) {
-                rc = -9;
-                break;
-            }
-            const int sw = (rx[rx_len - 2] << 8) | rx[rx_len - 1];
-            if (sw != 0x9000) {
-                rc = sw;
-                break;
-            }
-            if (out[0] == 3) {
-                if (rx_len == 5 && rx[0] == 0xC1 && rx[1] == 0x01) {
-                    out[1] = rx[2] & 0x01;
-                } else {
-                    rc = -9;
-                }
-            }
-        }
-        out[4] = static_cast<int32_t>(static_cast<uint32_t>(m5::utility::millis()) - t0);
+        rc            = mnlic_run(dep, *out, take_pin);
+        out->total_ms = elapsed();
         // deactivate() は失敗すると PUPI をログに出すので、DESELECT だけを送る
         (void)g_nfc_b->deselect(picc.pupi);
     }

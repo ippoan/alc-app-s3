@@ -28,6 +28,7 @@ use alc_hub_core::protocol::{parse_line, HostCommand, HostKind};
 use anyhow::Result;
 use esp_idf_svc::hal::delay::FreeRtos;
 use esp_idf_svc::sys;
+#[cfg(not(feature = "hce-probe"))]
 use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -124,6 +125,7 @@ unsafe fn usb_serial_jtag_driver_install(rx_bytes: usize) -> sys::esp_err_t {
 
 /// 受信バッファの先頭から 1 行 (CR か LF まで) を取り出す。改行がまだ来て
 /// いなければ `None`。改行の来ないゴミが [`MAX_LINE`] を超えたら捨てる。
+#[cfg(not(feature = "hce-probe"))]
 pub fn take_line(acc: &mut Vec<u8>) -> Option<String> {
     let pos = acc.iter().position(|&b| b == b'\n' || b == b'\r')?;
     let line_bytes: Vec<u8> = acc.drain(..=pos).collect();
@@ -132,6 +134,52 @@ pub fn take_line(acc: &mut Vec<u8>) -> Option<String> {
             .trim()
             .to_string(),
     )
+}
+
+/// 試験版の [`take_line`]。行に暗証番号が入りうるので、途中の写しを作らず、取り出した後の
+/// バッファを 0 で上書きする。返した行は呼び出し側が [`wipe_string`] する
+#[cfg(feature = "hce-probe")]
+pub fn take_line(acc: &mut Vec<u8>) -> Option<String> {
+    let pos = acc.iter().position(|&b| b == b'\n' || b == b'\r')?;
+    let line = match std::str::from_utf8(&acc[..pos]) {
+        Ok(s) => s.trim().to_string(),
+        // 文字化けした行は中身を写さず「不明なコマンド」にする
+        Err(_) => char::REPLACEMENT_CHARACTER.to_string(),
+    };
+    acc.drain(..=pos);
+    // 前へ詰めた後ろに残る写し
+    for b in acc.spare_capacity_mut() {
+        // SAFETY: 確保済みの領域への書き込み
+        unsafe { std::ptr::write_volatile(b.as_mut_ptr(), 0) };
+    }
+    Some(line)
+}
+
+/// 0 で上書きする (最適化で消えないように volatile で書く)
+#[cfg(feature = "hce-probe")]
+pub(crate) fn wipe(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: 有効な参照への書き込み
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
+
+/// 文字列の中身を 0 で上書きして捨てる
+#[cfg(feature = "hce-probe")]
+fn wipe_string(s: String) {
+    wipe(&mut s.into_bytes());
+}
+
+/// 標準入力を直接読む。std の stdin は内部のバッファに写しが残り、消せない
+#[cfg(feature = "hce-probe")]
+fn read_stdin(buf: &mut [u8]) -> std::io::Result<usize> {
+    let n = unsafe { sys::read(0, buf.as_mut_ptr().cast(), buf.len() as _) };
+    usize::try_from(n).map_err(|_| std::io::Error::last_os_error())
+}
+
+#[cfg(not(feature = "hce-probe"))]
+fn read_stdin(buf: &mut [u8]) -> std::io::Result<usize> {
+    std::io::stdin().lock().read(buf)
 }
 
 /// 改行の来ないゴミを捨てる (行が取れなかったときに呼ぶ)
@@ -205,14 +253,18 @@ pub fn spawn_reader_rx(
         .stack_size(stack_size)
         .spawn(move || {
             let mut chunk = [0u8; 64];
-            let mut acc: Vec<u8> = Vec::new();
+            // 試験版は伸ばさない (伸ばすと元の場所に写しが残る)。上限は MAX_LINE + 1 回分の読み取り
+            let mut acc: Vec<u8> =
+                Vec::with_capacity(if cfg!(feature = "hce-probe") { 2 * MAX_LINE } else { 0 });
             // シリアル OTA の生バイトの受け口 (受信中だけ Some)
             let mut raw: Option<crate::ota::SerialSink> = None;
             loop {
-                match std::io::stdin().lock().read(&mut chunk) {
+                match read_stdin(&mut chunk) {
                     Ok(0) => FreeRtos::delay_ms(20),
                     Ok(n) => {
                         acc.extend_from_slice(&chunk[..n]);
+                        #[cfg(feature = "hce-probe")]
+                        wipe(&mut chunk[..n]);
                         loop {
                             if feed_serial_ota(&mut raw, &mut acc) {
                                 break; // 続きのバイトを待つ
@@ -224,6 +276,8 @@ pub fn spawn_reader_rx(
                                     // (alarm / print / timecard / bp-station) を覆える
                                     alc_hub_common::hostout::begin_line();
                                     on_line(&line);
+                                    #[cfg(feature = "hce-probe")]
+                                    wipe_string(line);
                                     raw = crate::ota::take_serial_sink();
                                 }
                                 None => {
