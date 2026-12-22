@@ -1108,6 +1108,7 @@ struct MnLicOut {
     open_ms: i32,
     total_ms: i32,
     sent: i32,
+    p2: i32,
     expiry: [u8; 8],
 }
 
@@ -1209,7 +1210,7 @@ pub mod mnlic_pin {
 
 /// マイナ免許証を読む試験 (ippoan/alc-app#1250)。
 ///
-/// 送る命令は shim の中に固定。番号を預かっていなければ「免許の有無」と「暗証番号の設定の有無」だけを読み、
+/// 送る命令は shim の中に固定。番号を預かっていなければ「免許の有無」「暗証番号の設定の有無」「残り回数」だけを読み、
 /// 預かっていれば ([`mnlic_pin`]) 照合を 1 回だけ送って有効期間の末日を読む。出力は `EVT NFC_MNLIC` と、
 /// 読めたときの `RMNLIC EXP <末日>` だけ (println)。番号・PUPI・ATQB と応答の生バイトは出さない。
 ///
@@ -1299,7 +1300,8 @@ impl MnLicProbe {
         }
         self.done = rc == 0 || spent;
         self.last_at = now_ms();
-        let MnLicOut { step, pin, left, fwi, open_ms, total_ms, .. } = out;
+        let MnLicOut { step, pin, left, fwi, open_ms, total_ms, p2, .. } = out;
+        let p2 = if p2 == 0 { "-".to_string() } else { format!("{p2:02X}") };
         let step = ["open", "ap", "ef", "read", "left", "verify", "ef2", "read2"]
             .get(step as usize)
             .copied()
@@ -1307,7 +1309,7 @@ impl MnLicProbe {
         let rc = if rc > 0 { format!("sw{rc:04X}") } else { rc.to_string() };
         let or_dash = |v: i32| if v < 0 { "-".to_string() } else { v.to_string() };
         println!(
-            "EVT NFC_MNLIC step={step} rc={rc} pin={} left={} fwi={} open_ms={open_ms} total_ms={total_ms}",
+            "EVT NFC_MNLIC step={step} rc={rc} pin={} left={} p2={p2} fwi={} open_ms={open_ms} total_ms={total_ms}",
             or_dash(pin),
             or_dash(left),
             or_dash(fwi)

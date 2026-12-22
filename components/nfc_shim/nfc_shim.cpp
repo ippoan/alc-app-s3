@@ -861,9 +861,9 @@ extern "C" int nfc_shim_relay_transceive(const uint8_t* cmd, int cmd_len, uint8_
 
 // ===== マイナ免許証の試験 (試験版だけが呼ぶ、ippoan/alc-app#1250) =====
 // 警察庁の公開仕様「免許情報記録個人番号カードの仕様」(V010 別紙3・別添3-1)。
-//  - 番号が無いとき: 暗証番号なしで読める WEF01 (暗証番号の設定の有無) だけを読む
-//  - 番号が在るとき: 続けて残り回数を見て、**10 回残っているときだけ照合を 1 回**送り、
-//    WEF02 の先頭 64 バイトから有効期間の末日 (C5) だけを取り出す
+//  - 番号が無いとき: 暗証番号なしで読める WEF01 (暗証番号の設定の有無) と、照合の残り回数を読む
+//  - 番号が在るとき: **10 回残っているときだけ照合を 1 回**送り、WEF02 の先頭 64 バイトから
+//    有効期間の末日 (C5) だけを取り出す
 // **送る命令はここに固定する。** 呼び出し元から APDU を受け取らない。照合を送る所は
 // mnlic_verify_once の 1 か所だけで、番号は送る直前に take_pin で取り出す (呼び出し元の控えは
 // そこで消える)。失敗しても打ち直さない (間違えると試行回数が減り、閉塞する)
@@ -873,8 +873,13 @@ constexpr uint8_t kMnlicSelectAp[] = {0x00, 0xA4, 0x04, 0x0C, 0x10, 0xA0, 0x00, 
                                       0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 constexpr uint8_t kMnlicSelectWef01[] = {0x00, 0xA4, 0x02, 0x0C, 0x02, 0x00, 0x1A};
 constexpr uint8_t kMnlicReadWef01[]   = {0x00, 0xB0, 0x00, 0x00, 0x03};
-// ボディなしの VERIFY = 残り回数の問い合わせ (回数は減らない)
-constexpr uint8_t kMnlicTriesLeft[]   = {0x00, 0x20, 0x00, 0x82};
+// ボディなしの VERIFY = 残り回数の問い合わせ (回数は減らない)。照合鍵は IEF01 (EF-ID 0006) なので
+// P2 は短縮 EF-ID 6 の指定 (0x86)。別添3-1 の例の 0x82 は実機のカードで 6A82 だった。0x86 が通らない
+// カードの控えとして、IEF01 を選んでからカレント EF の指定 (0x80) で聞く。
+// **ほかの P2 は試さない** (別の鍵に当たらないように)
+constexpr uint8_t kMnlicTriesLeftSfi[] = {0x00, 0x20, 0x00, 0x86};
+constexpr uint8_t kMnlicSelectIef01[]  = {0x00, 0xA4, 0x02, 0x0C, 0x02, 0x00, 0x06};
+constexpr uint8_t kMnlicTriesLeftCur[] = {0x00, 0x20, 0x00, 0x80};
 constexpr uint8_t kMnlicSelectWef02[] = {0x00, 0xA4, 0x02, 0x0C, 0x02, 0x00, 0x1B};
 constexpr uint8_t kMnlicReadWef02[]   = {0x00, 0xB0, 0x00, 0x00, 0x40};
 
@@ -945,11 +950,12 @@ int mnlic_send(m5::nfc::isodep::IsoDEP& dep, const uint8_t* cmd, const uint16_t 
     return sw == 0x9000 ? 0 : sw;
 }
 
-// 照合を 1 回だけ送る。番号が無い (期限切れ) なら送らずに -10。
+// 照合を 1 回だけ送る。p2 は残り回数を返したのと同じ指定。番号が無い (期限切れ) なら送らずに -10。
 // 応答を取り損ねると成否が分からないまま 1 回使うので、待ちはカードの FWT より長く取る
-int mnlic_verify_once(m5::nfc::isodep::IsoDEP& dep, const uint8_t fwi, int (*take_pin)(uint8_t*), int32_t& sent)
+int mnlic_verify_once(m5::nfc::isodep::IsoDEP& dep, const uint8_t p2, const uint8_t fwi, int (*take_pin)(uint8_t*),
+                      int32_t& sent)
 {
-    uint8_t cmd[9] = {0x00, 0x20, 0x00, 0x82, 0x04};
+    uint8_t cmd[9] = {0x00, 0x20, 0x00, p2, 0x04};
     if (!take_pin(cmd + 5)) {
         return -10;
     }
@@ -1006,6 +1012,7 @@ struct MnlicOut {
     int32_t open_ms;
     int32_t total_ms;
     int32_t sent;  // 照合を送ったか
+    int32_t p2;    // 残り回数を返した P2 (0x86 / 0x80、0=どちらも返さない)
     char expiry[8];
 };
 
@@ -1034,27 +1041,40 @@ int mnlic_run(m5::nfc::isodep::IsoDEP& dep, MnlicOut& out, int (*take_pin)(uint8
         return -9;
     }
     out.pin = rx[2] & 0x01;
-    if (take_pin == nullptr || out.pin != 1) {
+    if (out.pin != 1) {
         return 0;
     }
 
-    g_mnlic_layer.start(*g_nfc_b, 1500U);
-    rc = send(4, kMnlicTriesLeft, sizeof(kMnlicTriesLeft));
-    if (rc > 0 && (rc & 0xFFF0) == 0x63C0) {
-        out.left = rc & 0x0F;
+    const auto is_count = [](const int sw) { return sw > 0 && (sw & 0xFFF0) == 0x63C0; };
+    g_mnlic_layer.start(*g_nfc_b, 2000U);
+    rc     = send(4, kMnlicTriesLeftSfi, sizeof(kMnlicTriesLeftSfi));
+    out.p2 = is_count(rc) ? kMnlicTriesLeftSfi[3] : 0;
+    if (rc >= 0 && !is_count(rc)) {
+        rc = send(4, kMnlicSelectIef01, sizeof(kMnlicSelectIef01));
+        if (rc == 0) {
+            rc     = send(4, kMnlicTriesLeftCur, sizeof(kMnlicTriesLeftCur));
+            out.p2 = is_count(rc) ? kMnlicTriesLeftCur[3] : 0;
+        }
     }
-    if (rc != 0x63CA) {
-        return rc == 0 ? 0x9000 : rc;  // 残り 10 回でなければ送らない
+    if (!is_count(rc)) {
+        return rc == 0 ? 0x9000 : rc;
+    }
+    out.left = rc & 0x0F;
+    if (take_pin == nullptr) {
+        return 0;
+    }
+    if (out.left != 10) {
+        return rc;  // 残り 10 回でなければ送らない
     }
 
-    rc = mnlic_verify_once(dep, static_cast<uint8_t>(out.fwi), take_pin, out.sent);
+    rc = mnlic_verify_once(dep, static_cast<uint8_t>(out.p2), static_cast<uint8_t>(out.fwi), take_pin, out.sent);
     mnlic_scrub();
     if (rc == -10) {
         return rc;
     }
     out.step = 5;
     if (rc != 0) {
-        out.left = (rc > 0 && (rc & 0xFFF0) == 0x63C0) ? (rc & 0x0F) : -1;
+        out.left = is_count(rc) ? (rc & 0x0F) : -1;
         return rc;
     }
 
@@ -1073,7 +1093,7 @@ int mnlic_run(m5::nfc::isodep::IsoDEP& dep, MnlicOut& out, int (*take_pin)(uint8
 
 }  // namespace
 
-// take_pin: NULL なら WEF01 まで。照合の直前に 1 回だけ呼び、4 桁を書いて 1 を返す (無ければ 0)。
+// take_pin: NULL なら残り回数まで。照合の直前に 1 回だけ呼び、4 桁を書いて 1 を返す (無ければ 0)。
 // 戻り値: 0=最後まで読めた, >0=カードが返した SW, -1 未初期化, -2 カード無し, -3 ATTRIB 失敗,
 //   -4 ISO14443-4 非対応, -5 送受信失敗, -8 持ち時間切れ, -9 応答の形が違う, -10 番号の期限切れ
 extern "C" int nfc_shim_mnlic_probe(MnlicOut* out, int (*take_pin)(uint8_t*))
