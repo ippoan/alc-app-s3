@@ -862,8 +862,8 @@ extern "C" int nfc_shim_relay_transceive(const uint8_t* cmd, int cmd_len, uint8_
 // ===== マイナ免許証の試験 (試験版だけが呼ぶ、ippoan/alc-app#1250) =====
 // 警察庁の公開仕様「免許情報記録個人番号カードの仕様」(V010 別紙3・別添3-1)。
 //  - 番号が無いとき: 暗証番号なしで読める WEF01 (暗証番号の設定の有無) と、照合の残り回数を読む
-//  - 番号が在るとき: **10 回残っているときだけ照合を 1 回**送り、WEF02 の先頭 64 バイトから
-//    有効期間の末日 (C5) だけを取り出す
+//  - 番号が在るとき: **10 回残っているときだけ照合を 1 回**送り、WEF02 から有効期間の末日 (C5) と
+//    免許情報記録番号 (E7) だけを取り出す
 // **送る命令はここに固定する。** 呼び出し元から APDU を受け取らない。照合を送る所は
 // mnlic_verify_once の 1 か所だけで、番号は送る直前に take_pin で取り出す (呼び出し元の控えは
 // そこで消える)。失敗しても打ち直さない (間違えると試行回数が減り、閉塞する)
@@ -881,7 +881,11 @@ constexpr uint8_t kMnlicTriesLeftSfi[] = {0x00, 0x20, 0x00, 0x86};
 constexpr uint8_t kMnlicSelectIef01[]  = {0x00, 0xA4, 0x02, 0x0C, 0x02, 0x00, 0x06};
 constexpr uint8_t kMnlicTriesLeftCur[] = {0x00, 0x20, 0x00, 0x80};
 constexpr uint8_t kMnlicSelectWef02[] = {0x00, 0xA4, 0x02, 0x0C, 0x02, 0x00, 0x1B};
-constexpr uint8_t kMnlicReadWef02[]   = {0x00, 0xB0, 0x00, 0x00, 0x40};
+// WEF02 を読む上限 (1 回のバイト数・位置・回数・時間)
+constexpr size_t kMnlicChunk       = 128;
+constexpr size_t kMnlicMaxPos      = 4096;
+constexpr int32_t kMnlicMaxReads   = 40;
+constexpr uint32_t kMnlicReadMaxMs = 4000;
 
 RelayLayer g_mnlic_layer;
 
@@ -969,41 +973,6 @@ int mnlic_verify_once(m5::nfc::isodep::IsoDEP& dep, const uint8_t p2, const uint
     return rc;
 }
 
-// WEF02 の先頭から C5 (有効期間の末日、元号 + YYMMDD の数字) を探して写す
-bool mnlic_find_expiry(const uint8_t* p, const size_t n, char out[8])
-{
-    size_t i = 0;
-    while (i + 2 <= n) {
-        const uint8_t tag = p[i++];
-        size_t len        = p[i++];
-        if (tag < 0xC1) {
-            return false;  // 2 バイトのタグ (0x100〜) か壊れたデータ。C5 はその前にある
-        }
-        if (len == 0x82) {
-            if (i + 2 > n) {
-                return false;
-            }
-            len = static_cast<size_t>(p[i] << 8) | p[i + 1];
-            i += 2;
-        } else if (len & 0x80) {
-            return false;
-        }
-        if (len > n - i) {
-            return false;
-        }
-        if (tag == 0xC5) {
-            if (len != 7 || !std::all_of(p + i, p + i + len, [](uint8_t c) { return c >= '0' && c <= '9'; })) {
-                return false;
-            }
-            std::memcpy(out, p + i, len);
-            out[len] = 0;
-            return true;
-        }
-        i += len;
-    }
-    return false;
-}
-
 struct MnlicOut {
     int32_t step;  // 止まった所: 0=open 1=ap 2=ef 3=read 4=left 5=verify 6=ef2 7=read2
     int32_t pin;   // 1=設定あり 0=設定なし -1=不明
@@ -1013,12 +982,89 @@ struct MnlicOut {
     int32_t total_ms;
     int32_t sent;  // 照合を送ったか
     int32_t p2;    // 残り回数を返した P2 (0x86 / 0x80、0=どちらも返さない)
+    int32_t reads;  // WEF02 を読んだ回数
     char expiry[8];
+    char number[16];
 };
+
+// WEF02 の TLV を順にたどり、C5 (有効期間の末日、数字 7 桁) と E7 (免許情報記録番号、数字 12 桁) を写す。
+// 間にある条件・備考・欠字は長さが決まっていないので、位置は決め打ちしない。目的でない値は
+// 長さの分だけ飛ばす (次の見出しが窓に入っていれば読み直さない)。タグは昇順なので、E7 で止まるか、
+// それより後のタグに当たったら終える — 写真などは読みに行かない。0 = 両方見つかった、-9 = 足りない
+int mnlic_read_wef02(m5::nfc::isodep::IsoDEP& dep, uint8_t (&win)[kMnlicChunk + 2], MnlicOut& out)
+{
+    size_t base = 0, have = 0;  // 窓にある範囲 [base, base + have)
+    // [at, at + len) を窓に入れる
+    const auto need = [&](const size_t at, const size_t len) -> int {
+        if (at >= base && at + len <= base + have) {
+            return 0;
+        }
+        have = 0;
+        if (at + len > kMnlicMaxPos || out.reads >= kMnlicMaxReads) {
+            return -9;
+        }
+        const size_t le     = std::min(kMnlicChunk, kMnlicMaxPos - at);
+        const uint8_t cmd[] = {0x00, 0xB0, static_cast<uint8_t>(at >> 8), static_cast<uint8_t>(at),
+                               static_cast<uint8_t>(le)};
+        uint16_t rx_len     = sizeof(win);
+        ++out.reads;
+        const int rc = mnlic_send(dep, cmd, sizeof(cmd), win, rx_len);
+        if (rc != 0) {
+            return rc == -8 ? -9 : rc;
+        }
+        base = at;
+        have = std::min<size_t>(rx_len - 2U, le);
+        return len <= have ? 0 : -9;
+    };
+    const auto digits = [&](const size_t at, const size_t len, char* to) {
+        const uint8_t* p = win + (at - base);
+        if (std::all_of(p, p + len, [](uint8_t c) { return c >= '0' && c <= '9'; })) {
+            std::memcpy(to, p, len);
+        }
+    };
+
+    size_t pos = 0;
+    for (;;) {
+        int rc = need(pos, 2);
+        if (rc != 0) {
+            return rc;
+        }
+        const uint8_t tag = win[pos - base];
+        size_t len        = win[pos - base + 1];
+        size_t head       = 2;
+        if (tag < 0xC1 || tag > 0xE7) {
+            return -9;
+        }
+        if (len == 0x82) {
+            head = 4;
+            rc   = need(pos, head);
+            if (rc != 0) {
+                return rc;
+            }
+            len = static_cast<size_t>(win[pos - base + 2] << 8) | win[pos - base + 3];
+        } else if (len & 0x80) {
+            return -9;
+        }
+        if (pos + head + len > kMnlicMaxPos) {
+            return -9;
+        }
+        if ((tag == 0xC5 && len == 7) || (tag == 0xE7 && len == 12)) {
+            rc = need(pos, head + len);
+            if (rc != 0) {
+                return rc;
+            }
+            digits(pos + head, len, tag == 0xC5 ? out.expiry : out.number);
+        }
+        if (tag == 0xE7) {
+            return (out.expiry[0] && out.number[0]) ? 0 : -9;
+        }
+        pos += head + len;
+    }
+}
 
 int mnlic_run(m5::nfc::isodep::IsoDEP& dep, MnlicOut& out, int (*take_pin)(uint8_t*))
 {
-    uint8_t rx[80]{};
+    uint8_t rx[kMnlicChunk + 2]{};
     uint16_t rx_len = 0;
     const auto send = [&](const int32_t step, const uint8_t* cmd, const uint16_t len) {
         out.step = step;
@@ -1078,13 +1124,11 @@ int mnlic_run(m5::nfc::isodep::IsoDEP& dep, MnlicOut& out, int (*take_pin)(uint8
         return rc;
     }
 
-    g_mnlic_layer.start(*g_nfc_b, 2000U);
+    g_mnlic_layer.start(*g_nfc_b, kMnlicReadMaxMs);
     rc = send(6, kMnlicSelectWef02, sizeof(kMnlicSelectWef02));
     if (rc == 0) {
-        rc = send(7, kMnlicReadWef02, sizeof(kMnlicReadWef02));
-    }
-    if (rc == 0 && !mnlic_find_expiry(rx, rx_len - 2U, out.expiry)) {
-        rc = -9;
+        out.step = 7;
+        rc       = mnlic_read_wef02(dep, rx, out);
     }
     mnlic_wipe(rx, sizeof(rx));
     mnlic_scrub();
