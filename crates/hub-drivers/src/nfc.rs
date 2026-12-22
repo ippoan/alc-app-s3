@@ -446,6 +446,8 @@ fn run(
     let mut carins_hold: Option<CarinsHold> = None;
     #[cfg(feature = "hce-probe")]
     let mut hce = HceProbe::default();
+    #[cfg(feature = "hce-probe")]
+    let mut mnlic = MnLicProbe::default();
 
     // 存在検知のベースライン (-1 = 未較正、初回測定値で初期化)。
     // 振幅はカード系、位相はスマホ系 (モバイルSuica 等、振幅に出にくい) を拾う
@@ -691,6 +693,8 @@ fn run(
                         if carins_hold.is_none() {
                             hce.seen("F");
                         }
+                        #[cfg(feature = "hce-probe")]
+                        mnlic.not_b_only();
                         // 車検証の上に重ねた交通系が読めた。hold を解く
                         carins_hold = None;
                     }
@@ -717,6 +721,8 @@ fn run(
                         log::info!("nfc: nfca random UID — gate に載せない");
                         #[cfg(feature = "hce-probe")]
                         hce.seen("A");
+                        #[cfg(feature = "hce-probe")]
+                        mnlic.not_b_only();
                     }
                     // 保持中の電子車検証がまだ載っている。読み直さない
                     Ok(Some(uid)) if carins_hold.as_ref().is_some_and(|h| h.uid == uid) => {
@@ -729,6 +735,8 @@ fn run(
                         // 乱数でない UID = 普通のカード。この周は携帯として扱わない
                         #[cfg(feature = "hce-probe")]
                         hce.begin_cycle();
+                        #[cfg(feature = "hce-probe")]
+                        mnlic.not_b_only();
                         // hold 中に別の uid = 別のカード。hold を解き、新しいカードとして読む
                         carins_hold = None;
                         // 電子車検証は Type-A + ISO14443-4 (ISO-DEP) の DESFire (issue #105)。
@@ -789,6 +797,16 @@ fn run(
                 // 周末に B モードへ戻す (PollOrder の doc 参照)。F/A のどちらで
                 // 終わっていても、待機と次周先頭の B を切替ゼロにする
                 unsafe { nfc_shim_prepare_mode_b() };
+            }
+        }
+
+        // マイナ免許証の試験。携帯の判定 (上の `hce.run`) が済んでから、B だけのカードにだけ打つ
+        #[cfg(feature = "hce-probe")]
+        if license_first && carins_hold.is_none() {
+            mnlic.on_b(b_rc);
+            if mnlic.run(hce.no_type_a()) {
+                // 往復の間に応答が途切れたことにして数え直さない
+                hce.last_at = now_ms();
             }
         }
 
@@ -967,6 +985,8 @@ struct HceProbe {
     tries: u32,
     /// この 1 回で成功したか
     done: bool,
+    /// この 1 回で、Type-A が無応答 (-2) で開けなかった回数
+    no_a: u32,
 }
 
 #[cfg(feature = "hce-probe")]
@@ -992,9 +1012,15 @@ impl HceProbe {
             self.first_at = now;
             self.tries = 0;
             self.done = false;
+            self.no_a = 0;
         }
         self.last_at = now;
         self.via.get_or_insert(via);
+    }
+
+    /// 打ち切るまで毎回 Type-A が無応答だったか (= 携帯ではなく Type-B だけのカード)
+    fn no_type_a(&self) -> bool {
+        self.no_a >= Self::MAX_TRIES
     }
 
     /// この周に携帯らしい応答があれば 1 往復して 1 行出す
@@ -1015,7 +1041,10 @@ impl HceProbe {
         let mut t_end = now_ms();
         let open_ms = t_end - t_open;
         let rc = match opened {
-            Err(rc) => rc.to_string(),
+            Err(rc) => {
+                self.no_a += u32::from(rc == nfc_sticky::RC_NO_CARD);
+                rc.to_string()
+            }
             Ok((session, _)) if relay::is_on() => {
                 relay::run(session, t_end.saturating_sub(self.first_at), open_ms);
                 // 応答が GAP_MS 途切れるまで開き直さない
@@ -1061,6 +1090,106 @@ impl HceProbe {
             self.tries,
             t_end.saturating_sub(self.first_at)
         );
+    }
+}
+
+#[cfg(feature = "hce-probe")]
+extern "C" {
+    fn nfc_shim_mnlic_probe(out: *mut i32) -> i32;
+}
+
+/// マイナ免許証の「免許の有無」と「暗証番号の設定の有無」だけを読む試験 (ippoan/alc-app#1250)。
+///
+/// 送る命令は shim の中の 3 つに固定 (暗証番号は送らない)。出力は `EVT NFC_MNLIC` の println 1 行だけで、
+/// PUPI・ATQB と応答の生バイトは出さない。
+///
+/// 打つのは **Type-B だけに応答するカード**と分かってから。この 1 回で F か A が応答したら打たない
+/// (携帯を Type-B で活性化すると FeliCa が数秒黙る)。従来の免許証は途中で落ちても数周で読めるので、
+/// 読めない周が続くまで待つ
+#[cfg(feature = "hce-probe")]
+#[derive(Default)]
+struct MnLicProbe {
+    /// 最後に応答した時刻。0 = まだ無い
+    last_at: u64,
+    /// ATQB の FWI が免許証の下限未満 (-8) の応答があった
+    low_fwi: bool,
+    /// SELECT MF で落ちた (-4) 周の数
+    mf_fails: u32,
+    /// 免許証として途中で落ちた (-3〜-7) 周の数
+    fails: u32,
+    /// F か A が応答した / 従来の免許証が読めた。この 1 回は打たない
+    blocked: bool,
+    tries: u32,
+    done: bool,
+}
+
+#[cfg(feature = "hce-probe")]
+impl MnLicProbe {
+    /// 失敗したときの上限
+    const MAX_TRIES: u32 = 2;
+    /// -4 がこの周数続いたら従来の免許証ではないとみなす (免許証の -4 は稀で、次の周に読める)
+    const MF_FAILS: u32 = 3;
+    /// 途中で落ちた周がこれだけ続いたら同じくみなす (免許証は遅くても 5〜6 周で読める)
+    const FAILS: u32 = 7;
+
+    /// 応答があった。[`HceProbe::GAP_MS`] 途切れていたら次の 1 回として数え直す
+    fn touch(&mut self) {
+        let now = now_ms();
+        if now.saturating_sub(self.last_at) >= HceProbe::GAP_MS {
+            *self = Self::default();
+        }
+        self.last_at = now;
+    }
+
+    /// F か A が応答した
+    fn not_b_only(&mut self) {
+        self.touch();
+        self.blocked = true;
+    }
+
+    /// この周の B の結果 (打っていない周は `i32::MIN`)
+    fn on_b(&mut self, rc: i32) {
+        match rc {
+            i32::MIN | nfc_sticky::RC_NO_CARD | nfc_sticky::RC_NOT_READY => return,
+            _ => self.touch(),
+        }
+        match rc {
+            0 => self.blocked = true,
+            nfc_sticky::RC_NOT_LICENSE => self.low_fwi = true,
+            _ => {
+                self.fails += 1;
+                self.mf_fails += u32::from(rc == nfc_sticky::RC_SELECT_MF_FAILED);
+            }
+        }
+    }
+
+    /// 条件がそろっていれば読んで 1 行出す。打ったら `true`。
+    /// `no_type_a` = 携帯の試験が Type-A の無応答で打ち切られた
+    fn run(&mut self, no_type_a: bool) -> bool {
+        // 離れた後に、たまった数だけで打たない
+        let present = self.last_at != 0 && now_ms().saturating_sub(self.last_at) < HceProbe::GAP_MS;
+        let card = self.mf_fails >= Self::MF_FAILS
+            || self.fails >= Self::FAILS
+            || (self.low_fwi && no_type_a);
+        if !present || !card || self.blocked || self.done || self.tries >= Self::MAX_TRIES {
+            return false;
+        }
+        self.tries += 1;
+
+        let mut out = [0i32; 5];
+        let rc = unsafe { nfc_shim_mnlic_probe(out.as_mut_ptr()) };
+        let [step, pin, fwi, open_ms, total_ms] = out;
+        self.done = rc == 0;
+        self.last_at = now_ms();
+        let step = ["open", "ap", "ef", "read"].get(step as usize).copied().unwrap_or("-");
+        let rc = if rc > 0 { format!("sw{rc:04X}") } else { rc.to_string() };
+        let or_dash = |v: i32| if v < 0 { "-".to_string() } else { v.to_string() };
+        println!(
+            "EVT NFC_MNLIC step={step} rc={rc} pin={} fwi={} open_ms={open_ms} total_ms={total_ms}",
+            or_dash(pin),
+            or_dash(fwi)
+        );
+        true
     }
 }
 

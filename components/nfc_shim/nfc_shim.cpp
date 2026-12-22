@@ -756,11 +756,12 @@ extern "C" int nfc_shim_isodep_a_transceive(const uint8_t* cmd, int cmd_len, uin
 //     呼び出し元の持ち時間で必ず打ち切る
 namespace {
 
-// 持ち時間が尽きたら送受信を失敗にする中継用の層。実際の送受信は g_nfc_a に任せる
+// 持ち時間が尽きたら送受信を失敗にする層。実際の送受信は start で渡した層に任せる
 class RelayLayer final : public m5::nfc::NFCLayerInterface {
 public:
-    void start(const uint32_t budget_ms)
+    void start(m5::nfc::NFCLayerInterface& base, const uint32_t budget_ms)
     {
+        _base    = &base;
         _until   = static_cast<uint32_t>(m5::utility::millis()) + budget_ms;
         _expired = false;
     }
@@ -772,7 +773,7 @@ public:
                     const uint32_t timeout_ms) override
     {
         const int32_t left = remaining();
-        if (left > 0 && g_nfc_a->transceive(rx, rx_len, tx, tx_len, std::min(timeout_ms, static_cast<uint32_t>(left)))) {
+        if (left > 0 && _base->transceive(rx, rx_len, tx, tx_len, std::min(timeout_ms, static_cast<uint32_t>(left)))) {
             return true;
         }
         _expired = remaining() <= 0;
@@ -781,7 +782,7 @@ public:
     }
     uint16_t maximum_fifo_depth() const override
     {
-        return g_nfc_a->maximum_fifo_depth();
+        return _base->maximum_fifo_depth();
     }
     // 以下は IsoDEP が使わない (純粋仮想なので置くだけ)
     bool read(uint8_t*, uint16_t&, const uint16_t) override
@@ -818,6 +819,7 @@ private:
     {
         return static_cast<int32_t>(_until - static_cast<uint32_t>(m5::utility::millis()));
     }
+    m5::nfc::NFCLayerInterface* _base{};
     uint32_t _until{};
     bool _expired{};
 };
@@ -849,11 +851,127 @@ extern "C" int nfc_shim_relay_transceive(const uint8_t* cmd, int cmd_len, uint8_
     }
     const m5::nfc::isodep::policy_t policy{/*fwt_ms=*/300U, /*wtx_max_ms=*/5000U, /*max_retries=*/0};
     uint16_t rx_len = static_cast<uint16_t>(std::min(out_cap, 0xFFFF));
-    g_relay_layer.start(budget_ms);
+    g_relay_layer.start(*g_nfc_a, budget_ms);
     if (!g_relay_dep.transceiveINF(out, rx_len, cmd, static_cast<uint16_t>(cmd_len), nullptr, &policy)) {
         return g_relay_layer.expired() ? -8 : -5;
     }
     return static_cast<int>(rx_len);
+}
+
+// ===== マイナ免許証の「免許の有無」と「暗証番号の設定の有無」 (試験版だけが呼ぶ) =====
+// 警察庁の公開仕様「免許情報記録個人番号カードの仕様」(V010 別紙3)。暗証番号なしで読める WEF01 だけを読む。
+// **送る命令は下の 3 つに固定する。** 呼び出し元から APDU を受け取らない — 照合 (暗証番号) の命令を
+// 送る経路を作らないため (間違えると試行回数が減り、閉塞する)
+namespace {
+
+constexpr uint8_t kMnlicSelectAp[] = {0x00, 0xA4, 0x04, 0x0C, 0x10, 0xA0, 0x00, 0x00, 0x02, 0x31, 0x06,
+                                      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+constexpr uint8_t kMnlicSelectWef01[] = {0x00, 0xA4, 0x02, 0x0C, 0x02, 0x00, 0x1A};
+constexpr uint8_t kMnlicReadWef01[]   = {0x00, 0xB0, 0x00, 0x00, 0x03};
+
+RelayLayer g_mnlic_layer;
+
+// WUPB → ATTRIB。NFCLayerB::select() は ATQB をログに出すので使わない。0 = 成功
+int mnlic_open(m5::nfc::b::PICC& picc, const uint32_t budget_end)
+{
+    uint16_t len = m5::nfc::b::ATQB_LENGTH;
+    while (!g_nfc_b->wakeup(picc.atqb, len)) {
+        if (static_cast<int32_t>(budget_end - static_cast<uint32_t>(m5::utility::millis())) <= 0) {
+            return -2;  // カード無し
+        }
+        len = m5::nfc::b::ATQB_LENGTH;
+    }
+    if (!picc.isISO14443_4()) {
+        return -4;
+    }
+    // ATTRIB: PUPI, PARAM1=0, PARAM2=FSDI (106k), PARAM3=protocol type, PARAM4=CID 0
+    uint8_t cmd[9] = {0x1D};
+    std::memcpy(cmd + 1, picc.pupi, 4);
+    cmd[6] = std::min<uint8_t>(8, picc.maximumFrameLengthBits());
+    cmd[7] = picc.protocol[1] & 0x0F;
+    uint8_t rx[16]{};
+    uint16_t rx_len = sizeof(rx);
+    return (g_nfc_b->transceive(rx, rx_len, cmd, sizeof(cmd), 300U) && rx_len) ? 0 : -3;
+}
+
+}  // namespace
+
+// out = {step, pin, fwi, open_ms, total_ms}。step は 0=open 1=ap 2=ef 3=read (止まった所)、
+// pin は 1=設定あり 0=設定なし -1=不明、fwi は ATQB の値 (不明は -1)。
+// 戻り値: 0=読めた, >0=カードが返した SW (9000 以外), -1 未初期化, -2 カード無し, -3 ATTRIB 失敗,
+//   -4 ISO14443-4 非対応, -5 送受信失敗, -8 持ち時間切れ, -9 応答の形が違う
+extern "C" int nfc_shim_mnlic_probe(int32_t out[5])
+{
+    if (out == nullptr) {
+        return -1;
+    }
+    out[0] = 0;
+    out[1] = out[2] = -1;
+    out[3] = out[4] = 0;
+    if (!g_ready) {
+        return -1;
+    }
+    close_a_session();
+    g_units.update();
+    ensure_mode(m5::nfc::NFC::B);
+
+    const uint32_t t0 = m5::utility::millis();
+    m5::nfc::b::PICC picc{};
+    int rc = mnlic_open(picc, t0 + 100U);
+    if (rc != -2) {
+        out[2] = (picc.protocol[2] >> 4) & 0x0F;
+    }
+    out[3] = out[4] = static_cast<int32_t>(static_cast<uint32_t>(m5::utility::millis()) - t0);
+
+    if (rc == 0) {
+        m5::nfc::isodep::config_t cfg{};
+        cfg.fsc              = picc.maximumFrameLength();
+        cfg.pcd_max_frame_tx = cfg.pcd_max_frame_rx = m5::nfc::isodep::MAX_FRAME_SIZE;
+        g_mnlic_layer.start(*g_nfc_b, 1500U);
+        m5::nfc::isodep::IsoDEP dep{g_mnlic_layer, cfg};
+        const m5::nfc::isodep::policy_t policy{/*fwt_ms=*/500U, /*wtx_max_ms=*/1500U, /*max_retries=*/0};
+
+        const struct {
+            const uint8_t* cmd;
+            uint16_t len;
+        } steps[] = {{kMnlicSelectAp, sizeof(kMnlicSelectAp)},
+                     {kMnlicSelectWef01, sizeof(kMnlicSelectWef01)},
+                     {kMnlicReadWef01, sizeof(kMnlicReadWef01)}};
+        for (const auto& s : steps) {
+            ++out[0];
+            uint8_t rx[64]{};
+            uint16_t rx_len = sizeof(rx);
+            // transceiveAPDU は 61xx / 6Cxx で命令を自分で足すので使わない
+            if (!dep.transceiveINF(rx, rx_len, s.cmd, s.len, nullptr, &policy)) {
+                rc = g_mnlic_layer.expired() ? -8 : -5;
+                break;
+            }
+            if (rx_len < 2) {
+                rc = -9;
+                break;
+            }
+            const int sw = (rx[rx_len - 2] << 8) | rx[rx_len - 1];
+            if (sw != 0x9000) {
+                rc = sw;
+                break;
+            }
+            if (out[0] == 3) {
+                if (rx_len == 5 && rx[0] == 0xC1 && rx[1] == 0x01) {
+                    out[1] = rx[2] & 0x01;
+                } else {
+                    rc = -9;
+                }
+            }
+        }
+        out[4] = static_cast<int32_t>(static_cast<uint32_t>(m5::utility::millis()) - t0);
+        // deactivate() は失敗すると PUPI をログに出すので、DESELECT だけを送る
+        (void)g_nfc_b->deselect(picc.pupi);
+    }
+    if (rc != -2) {
+        reset_rf_field();  // 理由は nfc_shim_read_license_expiry と同じ
+        m5::utility::delay(60);
+    }
+    return rc;
 }
 
 extern "C" int nfc_shim_isodep_a_close(void)
