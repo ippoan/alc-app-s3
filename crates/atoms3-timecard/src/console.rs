@@ -51,7 +51,11 @@ use anyhow::Result;
 
 /// ビルド種別の語 (`DEVICE … FLAVOR=<語>`、`OTA SERIAL` の照合、Refs #279)。
 /// `vein-gps` は `vein` を、`vein` は `station` を含むので、含む側を先に見る
-pub const FLAVOR: &str = if cfg!(feature = "vein-gps") {
+///
+/// `hce-probe` (試験版) は配布版と違う語にする。同じ語だと alc-app の自動更新が配布版へ書き戻す
+pub const FLAVOR: &str = if cfg!(feature = "hce-probe") {
+    "timecard-vein-gps-hce"
+} else if cfg!(feature = "vein-gps") {
     "timecard-vein-gps"
 } else if cfg!(feature = "vein") {
     "timecard-vein"

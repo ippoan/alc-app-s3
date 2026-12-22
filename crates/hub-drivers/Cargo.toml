@@ -19,6 +19,8 @@ speaker = []
 vein = ["speaker"]
 # Unit GPS の UART 読み (Vein Base の PORT.A、ippoan/alc-app#514)。gps.rs
 gps = []
+# 携帯 (HCE) に SELECT AID を 1 往復して時間を測る試験版 (ippoan/alc-app#1250)。main に入れない
+hce-probe = []
 
 [dependencies]
 alc-hub-core = { path = "../hub-core" }

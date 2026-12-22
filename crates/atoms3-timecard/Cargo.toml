@@ -58,6 +58,8 @@ nfc-j6 = []
 # 中継基板の J6 へ移す版 — 書き込み画面の既定。旧構成 (NFC = PORT.A、`vein`) と書き込み時に
 # 選ぶ。点呼の記録に位置を付けるため、UART0 / 115200bps で NMEA を読み、`EVT GPS …` の行を USB へ出す
 vein-gps = ["vein", "porta-taken", "nfc-j6", "alc-hub-drivers/gps"]
+# 携帯 (HCE) に SELECT AID を 1 往復して時間を測る試験版 (ippoan/alc-app#1250)。main に入れない
+hce-probe = ["vein-gps", "alc-hub-drivers/hce-probe"]
 
 [build-dependencies]
 embuild = "0.33"

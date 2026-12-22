@@ -436,6 +436,8 @@ fn run(
     let mut last_license_rc = i32::MIN;
     // 読み終えた電子車検証 (issue #110)。載っている間は読み直さない (`CarinsHold` の doc)
     let mut carins_hold: Option<CarinsHold> = None;
+    #[cfg(feature = "hce-probe")]
+    let mut hce = HceProbe::default();
 
     // 存在検知のベースライン (-1 = 未較正、初回測定値で初期化)。
     // 振幅はカード系、位相はスマホ系 (モバイルSuica 等、振幅に出にくい) を拾う
@@ -629,6 +631,8 @@ fn run(
         // F → A を回すか。FelicaFirst は常に回す。LicenseFirst は B の結果と
         // (AlwaysPoll の待機周では) 周回番号の偶奇で決める — `nfc_sticky::run_fa`
         let mut run_fa = true;
+        #[cfg(feature = "hce-probe")]
+        hce.begin_cycle();
         // B / F を打つ周か。電子車検証の hold 中は CARINS_HOLD_RESCAN_MS に 1 回だけ
         let scan_bf = carins_hold
             .as_mut()
@@ -647,6 +651,10 @@ fn run(
             sticky = next;
             b_rc = rc;
             rf_present = rc != nfc_sticky::RC_NO_CARD && rc != nfc_sticky::RC_NOT_READY;
+            #[cfg(feature = "hce-probe")]
+            if rc == nfc_sticky::RC_NOT_LICENSE && carins_hold.is_none() {
+                hce.seen("B");
+            }
             run_fa = nfc_sticky::run_fa(got, sticky.on, rf_present, always_poll, cycle);
             // skip = B が周を取った (読了 / 粘着)、idle = AlwaysPoll の待機周の間引き
             fa = if run_fa {
@@ -671,6 +679,10 @@ fn run(
                         // ここでは発火しない — 確定窓を抜けた後に `deliver` が出す (issue #143)
                         tap_gate.observe(&idm, NfcEvent::Felica { idm: idm.clone() }, started, now_ms());
                         got = true;
+                        #[cfg(feature = "hce-probe")]
+                        if carins_hold.is_none() {
+                            hce.seen("F");
+                        }
                         // 車検証の上に重ねた交通系が読めた。hold を解く
                         carins_hold = None;
                     }
@@ -695,6 +707,8 @@ fn run(
                     // 毎回変わって無意味 (#166 は on_card で弾くが、それは gate の後で遅い)
                     Ok(Some(uid)) if alc_hub_core::nfca_uid::is_random_nfca_uid(&uid) => {
                         log::info!("nfc: nfca random UID — gate に載せない");
+                        #[cfg(feature = "hce-probe")]
+                        hce.seen("A");
                     }
                     // 保持中の電子車検証がまだ載っている。読み直さない
                     Ok(Some(uid)) if carins_hold.as_ref().is_some_and(|h| h.uid == uid) => {
@@ -704,6 +718,9 @@ fn run(
                         held = true;
                     }
                     Ok(Some(uid)) => {
+                        // 乱数でない UID = 普通のカード。この周は携帯として扱わない
+                        #[cfg(feature = "hce-probe")]
+                        hce.begin_cycle();
                         // hold 中に別の uid = 別のカード。hold を解き、新しいカードとして読む
                         carins_hold = None;
                         // 電子車検証は Type-A + ISO14443-4 (ISO-DEP) の DESFire (issue #105)。
@@ -746,6 +763,12 @@ fn run(
 
             // 確定窓の経過チェック (A の後)。いちばん重い B に入る前に発火できる
             deliver(tap_gate.poll(now_ms()), &status, &mut sink);
+
+            // 携帯の往復の計測。F が読めた周にも打つので `if !got` の外に置く
+            #[cfg(feature = "hce-probe")]
+            if carins_hold.is_none() {
+                hce.run();
+            }
 
             if !got && !license_first && scan_bf {
                 if poll_license(&mut tap_gate, &mut sink, &mut last_license_rc) == 0 {
@@ -916,6 +939,113 @@ impl IsoDepA {
 impl Drop for IsoDepA {
     fn drop(&mut self) {
         unsafe { nfc_shim_isodep_a_close() };
+    }
+}
+
+/// 携帯 (HCE) に SELECT AID を 1 往復して時間を測る試験 (ippoan/alc-app#1250)。main に入れない。
+///
+/// 出力は `EVT NFC_HCE` の println 1 行だけ (リング・遠隔ログ・画面には出さない)。
+/// UID・IDm・ATS と応答の生バイトは出さない
+#[cfg(feature = "hce-probe")]
+#[derive(Default)]
+struct HceProbe {
+    /// この周で最初に携帯らしい応答をした方式 (B / F / A)。`None` = この周は打たない
+    via: Option<&'static str>,
+    /// この 1 回 (置いてから離すまで) で最初に応答した時刻
+    first_at: u64,
+    /// 最後に応答した時刻。0 = まだ無い
+    last_at: u64,
+    /// この 1 回で打った回数
+    tries: u32,
+    /// この 1 回で成功したか
+    done: bool,
+}
+
+#[cfg(feature = "hce-probe")]
+impl HceProbe {
+    /// 独自の AID (F0 "ALCHCE" 01) を選ぶ SELECT
+    const SELECT: [u8; 14] = [
+        0x00, 0xA4, 0x04, 0x00, 0x08, 0xF0, 0x41, 0x4C, 0x43, 0x48, 0x43, 0x45, 0x01, 0x00,
+    ];
+    /// 応答がこれだけ途切れたら、次の 1 回として数え直す
+    const GAP_MS: u64 = 1_000;
+    /// 1 回あたりの失敗の上限 (成功は 1 回まで)
+    const MAX_TRIES: u32 = 3;
+
+    /// 周の先頭 (と、普通のカードだと分かったとき) に呼ぶ
+    fn begin_cycle(&mut self) {
+        self.via = None;
+    }
+
+    /// 携帯らしい応答があった
+    fn seen(&mut self, via: &'static str) {
+        let now = now_ms();
+        if self.last_at == 0 || now.saturating_sub(self.last_at) >= Self::GAP_MS {
+            self.first_at = now;
+            self.tries = 0;
+            self.done = false;
+        }
+        self.last_at = now;
+        self.via.get_or_insert(via);
+    }
+
+    /// この周に携帯らしい応答があれば 1 往復して 1 行出す
+    fn run(&mut self) {
+        let Some(via) = self.via else { return };
+        if self.done || self.tries >= Self::MAX_TRIES {
+            return;
+        }
+        self.tries += 1;
+
+        let mut ats = [0u8; 64];
+        let mut out = [0u8; 64];
+        let mut fwi = "-".to_string();
+        let mut apdu_ms = "-".to_string();
+        let mut tail = String::new();
+        let t_open = now_ms();
+        let opened = IsoDepA::open(&mut ats);
+        let mut t_end = now_ms();
+        let open_ms = t_end - t_open;
+        let rc = match opened {
+            Err(rc) => rc.to_string(),
+            Ok((session, n)) => {
+                // ATS = TL, T0, [TA], [TB], … 。TB があるときだけ、上位 4 bit が FWI
+                if n >= 2 && ats[1] & 0x20 != 0 {
+                    let tb = 2 + usize::from(ats[1] & 0x10 != 0);
+                    if tb < n {
+                        fwi = (ats[tb] >> 4).to_string();
+                    }
+                }
+                let t_apdu = now_ms();
+                let res = session.transceive(&Self::SELECT, &mut out);
+                t_end = now_ms();
+                apdu_ms = (t_end - t_apdu).to_string();
+                // 閉じる時間 (電界の入れ直し) は計測に入れない
+                drop(session);
+                self.last_at = now_ms();
+                match res.map(|len| &out[..len]) {
+                    Ok(&[0x01, st, hi, lo, 0x90, 0x00]) => {
+                        self.done = true;
+                        tail = format!(
+                            " scr={} lock={} up_ms={}",
+                            st & 1,
+                            (st >> 1) & 1,
+                            u16::from_be_bytes([hi, lo])
+                        );
+                        "0".to_string()
+                    }
+                    // AID が無い等の SW だけの応答。SW は出す
+                    Ok(&[a, b]) => format!("sw{a:02X}{b:02X}"),
+                    Ok(_) => "fmt".to_string(),
+                    Err(rc) => rc.to_string(),
+                }
+            }
+        };
+        println!(
+            "EVT NFC_HCE try={} via={via} since_ms={} open_ms={open_ms} apdu_ms={apdu_ms} rc={rc} fwi={fwi}{tail}",
+            self.tries,
+            t_end.saturating_sub(self.first_at)
+        );
     }
 }
 
