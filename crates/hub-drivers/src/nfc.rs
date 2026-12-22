@@ -230,11 +230,13 @@ pub fn start(
     drop(sda);
     drop(scl);
 
-    crate::task::name_next_psram(c"nfc", 8 * 1024);
+    // 試験版は携帯との中継の分だけ余裕を持たせる (スタックは PSRAM)
+    const STACK: usize = if cfg!(feature = "hce-probe") { 12 * 1024 } else { 8 * 1024 };
+    crate::task::name_next_psram(c"nfc", STACK);
     std::thread::Builder::new()
         .name("nfc".into())
         // APDU 組立 (String) + FFI 経由の hex 文字列バッファがあるため rs232.rs と同等
-        .stack_size(8 * 1024)
+        .stack_size(STACK)
         .spawn(move || run(i2c_port, sda_num, scl_num, order, gate, status, sink))?;
     Ok(())
 }
@@ -350,6 +352,12 @@ pub fn start_stall_watch() -> Result<()> {
                 if last != 0 {
                     LAST_LOOP_S.store(now_s(), Ordering::Relaxed);
                 }
+                continue;
+            }
+            // 携帯との中継中は読み取りの周が最長 30 秒止まる。上限を過ぎたら見張りに戻る
+            #[cfg(feature = "hce-probe")]
+            if now_s() < relay::UNTIL_S.load(Ordering::Relaxed) {
+                LAST_LOOP_S.store(now_s(), Ordering::Relaxed);
                 continue;
             }
             let ms = |s: u32| u64::from(s) * 1000;
@@ -1008,6 +1016,13 @@ impl HceProbe {
         let open_ms = t_end - t_open;
         let rc = match opened {
             Err(rc) => rc.to_string(),
+            Ok((session, _)) if relay::is_on() => {
+                relay::run(session, t_end.saturating_sub(self.first_at), open_ms);
+                // 応答が GAP_MS 途切れるまで開き直さない
+                self.done = true;
+                self.last_at = now_ms();
+                return;
+            }
             Ok((session, n)) => {
                 // ATS = TL, T0, [TA], [TB], … 。TB があるときだけ、上位 4 bit が FWI
                 if n >= 2 && ats[1] & 0x20 != 0 {
@@ -1046,6 +1061,230 @@ impl HceProbe {
             self.tries,
             t_end.saturating_sub(self.first_at)
         );
+    }
+}
+
+/// USB の先の PC と携帯のあいだで APDU をそのまま中継する (試験版、ippoan/alc-app#1250)。
+///
+/// 規格の処理は PC 側が持つ。中身は `RAPDU` の行にだけ出す (log・リング・画面に出さない)。
+/// 行の決まり: `NFC RELAY ON|OFF|CLOSE` / `NFC APDU <hex>` → `RAPDU <hex> ms=<n>` か
+/// `RAPDU ERR rc=<rc>`、開閉は `EVT NFC_RELAY OPEN …` / `EVT NFC_RELAY CLOSED reason=…`
+#[cfg(feature = "hce-probe")]
+pub mod relay {
+    use std::collections::VecDeque;
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Condvar, Mutex, MutexGuard};
+    use std::time::Duration;
+
+    use super::{now_ms, now_s, IsoDepA, LAST_LOOP_S};
+
+    extern "C" {
+        fn nfc_shim_relay_begin() -> i32;
+        fn nfc_shim_relay_transceive(
+            cmd: *const u8,
+            cmd_len: i32,
+            out: *mut u8,
+            out_cap: i32,
+            budget_ms: u32,
+        ) -> i32;
+    }
+
+    /// PC から指示が無いまま閉じるまでの時間
+    const IDLE_MS: u64 = 2_000;
+    /// 1 回の中継の上限
+    const MAX_MS: u64 = 30_000;
+    /// APDU の長さ (短い APDU: 見出し 4 〜 見出し 5 + 本文 255 + Le 1)
+    const CMD_LEN: std::ops::RangeInclusive<usize> = 4..=261;
+    /// 応答の上限 (本文 256 + SW 2)
+    const RSP_CAP: usize = 258;
+    /// 返事を待たずに送られた APDU をためる数
+    const QUEUE: usize = 4;
+
+    /// セッションが無い (shim の rc と同じ番号)
+    const RC_NO_SESSION: i32 = -7;
+    /// 引数不正 (16 進でない・長さが範囲外・ためすぎ)
+    const RC_BAD: i32 = -1;
+    /// 持ち時間切れ
+    const RC_EXPIRED: i32 = -8;
+
+    /// 中継中、読み取りの止まりを見張りに数えさせない期限 (起動からの秒、0 = 中継していない)
+    pub(super) static UNTIL_S: AtomicU32 = AtomicU32::new(0);
+
+    struct State {
+        on: bool,
+        open: bool,
+        host_close: bool,
+        queue: VecDeque<Vec<u8>>,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        on: false,
+        open: false,
+        host_close: false,
+        queue: VecDeque::new(),
+    });
+    static WAKE: Condvar = Condvar::new();
+
+    fn state() -> MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// 行頭から 1 回の書き込みで出す (途中に他の行が割り込まないように)
+    fn emit(text: &str) {
+        print!("{}", format!("\n{text}\n"));
+    }
+
+    fn emit_err(rc: i32) {
+        emit(&format!("RAPDU ERR rc={rc}"));
+    }
+
+    fn decode_hex(s: &str) -> Option<Vec<u8>> {
+        let nibble = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        let b = s.as_bytes();
+        if b.len() % 2 != 0 {
+            return None;
+        }
+        b.chunks_exact(2).map(|p| Some(nibble(p[0])? << 4 | nibble(p[1])?)).collect()
+    }
+
+    /// コンソールの 1 行。中継の命令なら処理して `true`
+    pub fn on_line(line: &str) -> bool {
+        match line {
+            "NFC RELAY ON" => {
+                state().on = true;
+                emit("OK NFC RELAY ON");
+            }
+            "NFC RELAY OFF" => {
+                let mut st = state();
+                st.on = false;
+                st.host_close = st.open;
+                drop(st);
+                WAKE.notify_one();
+                emit("OK NFC RELAY OFF");
+            }
+            "NFC RELAY CLOSE" => {
+                let mut st = state();
+                st.host_close = st.open;
+                drop(st);
+                WAKE.notify_one();
+            }
+            _ => {
+                let Some(hex) = line.strip_prefix("NFC APDU ") else {
+                    return false;
+                };
+                let cmd = decode_hex(hex.trim()).filter(|c| CMD_LEN.contains(&c.len()));
+                let mut st = state();
+                let rc = match cmd {
+                    _ if !st.open => RC_NO_SESSION,
+                    Some(cmd) if st.queue.len() < QUEUE => {
+                        st.queue.push_back(cmd);
+                        0
+                    }
+                    _ => RC_BAD,
+                };
+                drop(st);
+                if rc == 0 {
+                    WAKE.notify_one();
+                } else {
+                    emit_err(rc);
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn is_on() -> bool {
+        state().on
+    }
+
+    enum Next {
+        Apdu(Vec<u8>),
+        Close(&'static str),
+    }
+
+    /// 次の指示を待つ。`idle_at` / `max_at` を過ぎたら閉じる理由を返す
+    fn next(idle_at: u64, max_at: u64) -> Next {
+        let mut st = state();
+        loop {
+            if st.host_close {
+                return Next::Close("host");
+            }
+            let now = now_ms();
+            if now >= max_at {
+                return Next::Close("max");
+            }
+            if let Some(cmd) = st.queue.pop_front() {
+                return Next::Apdu(cmd);
+            }
+            if now >= idle_at {
+                return Next::Close("idle");
+            }
+            let wait = Duration::from_millis(idle_at.min(max_at) - now);
+            st = WAKE.wait_timeout(st, wait).unwrap_or_else(|e| e.into_inner()).0;
+        }
+    }
+
+    /// 開いた ISO-DEP を PC に預け、閉じるまで戻らない (最長 [`MAX_MS`])
+    pub(super) fn run(session: IsoDepA, since_ms: u64, open_ms: u64) {
+        let max_at = now_ms() + MAX_MS;
+        UNTIL_S.store(now_s() + (MAX_MS / 1000) as u32 + 5, Ordering::Relaxed);
+        // 失敗 (-7) は次の往復が同じ rc を返すので、ここでは見ない
+        unsafe { nfc_shim_relay_begin() };
+        {
+            let mut st = state();
+            st.open = true;
+            st.host_close = false;
+            st.queue.clear();
+        }
+        emit(&format!("EVT NFC_RELAY OPEN since_ms={since_ms} open_ms={open_ms}"));
+
+        let mut out = vec![0u8; RSP_CAP];
+        let mut idle_at = now_ms() + IDLE_MS;
+        let reason = loop {
+            let cmd = match next(idle_at, max_at) {
+                Next::Apdu(cmd) => cmd,
+                Next::Close(reason) => break reason,
+            };
+            let t0 = now_ms();
+            let n = unsafe {
+                nfc_shim_relay_transceive(
+                    cmd.as_ptr(),
+                    cmd.len() as i32,
+                    out.as_mut_ptr(),
+                    out.len() as i32,
+                    max_at.saturating_sub(t0) as u32,
+                )
+            };
+            let ms = now_ms() - t0;
+            if n < 0 {
+                emit_err(n);
+                break if n == RC_EXPIRED { "max" } else { "link" };
+            }
+            let mut text = String::with_capacity(RSP_CAP * 2 + 24);
+            text.push_str("RAPDU ");
+            for b in &out[..n as usize] {
+                let _ = write!(text, "{b:02X}");
+            }
+            let _ = write!(text, " ms={ms}");
+            emit(&text);
+            idle_at = now_ms() + IDLE_MS;
+        };
+
+        drop(session);
+        let left = {
+            let mut st = state();
+            st.open = false;
+            st.host_close = false;
+            std::mem::take(&mut st.queue)
+        };
+        // 閉じる間際に届いた APDU にも必ず返事をする
+        for _ in left {
+            emit_err(RC_NO_SESSION);
+        }
+        emit(&format!("EVT NFC_RELAY CLOSED reason={reason}"));
+        LAST_LOOP_S.store(now_s(), Ordering::Relaxed);
+        UNTIL_S.store(0, Ordering::Relaxed);
     }
 }
 

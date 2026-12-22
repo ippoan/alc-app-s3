@@ -35,7 +35,9 @@ use alc_hub_common::control::PairFlag;
 use alc_hub_common::{settings::Settings, status::SharedStatus};
 
 /// 行としてバッファする最大長 (超えたら読み捨て — バイナリノイズ対策)
-pub const MAX_LINE: usize = 512;
+///
+/// `hce-probe` (試験版) は `NFC APDU <hex>` (261 バイトの 16 進 = 522 文字 + 語) を受けるので広げる
+pub const MAX_LINE: usize = if cfg!(feature = "hce-probe") { 1024 } else { 512 };
 
 /// USB Serial/JTAG ドライバの受信リングの既定の大きさ [bytes]。
 /// シリアル OTA を受けない機種 (atoms3-print / atoms3-nfc) はこのまま使う

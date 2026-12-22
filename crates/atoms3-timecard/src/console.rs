@@ -100,6 +100,12 @@ fn handle_line(
     #[cfg(feature = "vein")] vein: &vein::Link,
     #[cfg(feature = "vein")] monitor: &SharedMonitor,
 ) {
+    // 携帯との APDU の中継 (試験版)。中身を他の処理やログへ渡さないよう、解析より前で受ける
+    #[cfg(feature = "hce-probe")]
+    if alc_hub_drivers::nfc::relay::on_line(line) {
+        return;
+    }
+
     let command = match parse_line(line, 0) {
         Ok(Some(command)) => command,
         Ok(None) => return, // 空行

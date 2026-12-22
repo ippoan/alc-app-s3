@@ -749,6 +749,113 @@ extern "C" int nfc_shim_isodep_a_transceive(const uint8_t* cmd, int cmd_len, uin
     return static_cast<int>(rx_len);
 }
 
+// ===== 携帯との APDU の中継 (試験版だけが呼ぶ、ippoan/alc-app#1250) =====
+// nfc_shim_isodep_a_transceive を使わない理由は 2 つ:
+//  1. transceiveAPDU は 61xx / 6Cxx を自分で追って応答をまとめる。中継は SW をそのまま PC へ返す
+//  2. 携帯はアプリの返事を待つ間 S(WTX) を送り続け、transceiveINF はそれが続く限り戻らない。
+//     呼び出し元の持ち時間で必ず打ち切る
+namespace {
+
+// 持ち時間が尽きたら送受信を失敗にする中継用の層。実際の送受信は g_nfc_a に任せる
+class RelayLayer final : public m5::nfc::NFCLayerInterface {
+public:
+    void start(const uint32_t budget_ms)
+    {
+        _until   = static_cast<uint32_t>(m5::utility::millis()) + budget_ms;
+        _expired = false;
+    }
+    bool expired() const
+    {
+        return _expired;
+    }
+    bool transceive(uint8_t* rx, uint16_t& rx_len, const uint8_t* tx, const uint16_t tx_len,
+                    const uint32_t timeout_ms) override
+    {
+        const int32_t left = remaining();
+        if (left > 0 && g_nfc_a->transceive(rx, rx_len, tx, tx_len, std::min(timeout_ms, static_cast<uint32_t>(left)))) {
+            return true;
+        }
+        _expired = remaining() <= 0;
+        rx_len   = 0;  // 失敗時に IsoDEP が受信バイトをログへ出さないように
+        return false;
+    }
+    uint16_t maximum_fifo_depth() const override
+    {
+        return g_nfc_a->maximum_fifo_depth();
+    }
+    // 以下は IsoDEP が使わない (純粋仮想なので置くだけ)
+    bool read(uint8_t*, uint16_t&, const uint16_t) override
+    {
+        return false;
+    }
+    bool write(const uint16_t, const uint8_t*, const uint16_t) override
+    {
+        return false;
+    }
+    uint16_t first_user_block() const override
+    {
+        return 0;
+    }
+    uint16_t last_user_block() const override
+    {
+        return 0;
+    }
+    uint16_t user_area_size() const override
+    {
+        return 0;
+    }
+    uint16_t unit_size_read() const override
+    {
+        return 0;
+    }
+    uint16_t unit_size_write() const override
+    {
+        return 0;
+    }
+
+private:
+    int32_t remaining() const
+    {
+        return static_cast<int32_t>(_until - static_cast<uint32_t>(m5::utility::millis()));
+    }
+    uint32_t _until{};
+    bool _expired{};
+};
+
+RelayLayer g_relay_layer;
+m5::nfc::isodep::IsoDEP g_relay_dep{g_relay_layer};
+
+}  // namespace
+
+// nfc_shim_isodep_a_open の直後に 1 回呼ぶ。ATS で決まった設定を写し、block number を 0 に戻す
+extern "C" int nfc_shim_relay_begin(void)
+{
+    if (!g_ready || !g_a_session) {
+        return -7;
+    }
+    g_relay_dep.config(g_nfc_a->isoDEP()->config());
+    return 0;
+}
+
+// APDU をそのまま 1 往復する。budget_ms で必ず戻る。閉じるのは呼び出し元。
+// 戻り値: >=0 受信バイト数 (SW 込み), -1 引数不正, -5 送受信失敗, -7 セッション無し, -8 持ち時間切れ
+extern "C" int nfc_shim_relay_transceive(const uint8_t* cmd, int cmd_len, uint8_t* out, int out_cap, uint32_t budget_ms)
+{
+    if (!g_ready || cmd == nullptr || cmd_len <= 0 || out == nullptr || out_cap < 256) {
+        return -1;
+    }
+    if (!g_a_session) {
+        return -7;
+    }
+    const m5::nfc::isodep::policy_t policy{/*fwt_ms=*/300U, /*wtx_max_ms=*/5000U, /*max_retries=*/0};
+    uint16_t rx_len = static_cast<uint16_t>(std::min(out_cap, 0xFFFF));
+    g_relay_layer.start(budget_ms);
+    if (!g_relay_dep.transceiveINF(out, rx_len, cmd, static_cast<uint16_t>(cmd_len), nullptr, &policy)) {
+        return g_relay_layer.expired() ? -8 : -5;
+    }
+    return static_cast<int>(rx_len);
+}
+
 extern "C" int nfc_shim_isodep_a_close(void)
 {
     close_a_session();
