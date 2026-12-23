@@ -66,6 +66,7 @@ extern "C" {
         cmd_len: i32,
         out: *mut u8,
         out_cap: i32,
+        fwt_ms: u32,
     ) -> i32;
     fn nfc_shim_isodep_a_close() -> i32;
 }
@@ -436,6 +437,8 @@ fn run(
     let mut last_license_rc = i32::MIN;
     // 読み終えた電子車検証 (issue #110)。載っている間は読み直さない (`CarinsHold` の doc)
     let mut carins_hold: Option<CarinsHold> = None;
+    #[cfg(feature = "hce")]
+    let mut phone_tap = alc_hub_core::phone_hce::Tap::default();
 
     // 存在検知のベースライン (-1 = 未較正、初回測定値で初期化)。
     // 振幅はカード系、位相はスマホ系 (モバイルSuica 等、振幅に出にくい) を拾う
@@ -629,6 +632,8 @@ fn run(
         // F → A を回すか。FelicaFirst は常に回す。LicenseFirst は B の結果と
         // (AlwaysPoll の待機周では) 周回番号の偶奇で決める — `nfc_sticky::run_fa`
         let mut run_fa = true;
+        #[cfg(feature = "hce")]
+        phone_tap.clear_cycle();
         // B / F を打つ周か。電子車検証の hold 中は CARINS_HOLD_RESCAN_MS に 1 回だけ
         let scan_bf = carins_hold
             .as_mut()
@@ -647,6 +652,10 @@ fn run(
             sticky = next;
             b_rc = rc;
             rf_present = rc != nfc_sticky::RC_NO_CARD && rc != nfc_sticky::RC_NOT_READY;
+            #[cfg(feature = "hce")]
+            if rc == nfc_sticky::RC_NOT_LICENSE {
+                phone_tap.seen(now_ms());
+            }
             run_fa = nfc_sticky::run_fa(got, sticky.on, rf_present, always_poll, cycle);
             // skip = B が周を取った (読了 / 粘着)、idle = AlwaysPoll の待機周の間引き
             fa = if run_fa {
@@ -671,6 +680,8 @@ fn run(
                         // ここでは発火しない — 確定窓を抜けた後に `deliver` が出す (issue #143)
                         tap_gate.observe(&idm, NfcEvent::Felica { idm: idm.clone() }, started, now_ms());
                         got = true;
+                        #[cfg(feature = "hce")]
+                        phone_tap.seen(now_ms());
                         // 車検証の上に重ねた交通系が読めた。hold を解く
                         carins_hold = None;
                     }
@@ -695,6 +706,8 @@ fn run(
                     // 毎回変わって無意味 (#166 は on_card で弾くが、それは gate の後で遅い)
                     Ok(Some(uid)) if alc_hub_core::nfca_uid::is_random_nfca_uid(&uid) => {
                         log::info!("nfc: nfca random UID — gate に載せない");
+                        #[cfg(feature = "hce")]
+                        phone_tap.seen(now_ms());
                     }
                     // 保持中の電子車検証がまだ載っている。読み直さない
                     Ok(Some(uid)) if carins_hold.as_ref().is_some_and(|h| h.uid == uid) => {
@@ -704,6 +717,9 @@ fn run(
                         held = true;
                     }
                     Ok(Some(uid)) => {
+                        // 乱数でない UID = 普通のカード・車検証。この周は携帯に打たない
+                        #[cfg(feature = "hce")]
+                        phone_tap.clear_cycle();
                         // hold 中に別の uid = 別のカード。hold を解き、新しいカードとして読む
                         carins_hold = None;
                         // 電子車検証は Type-A + ISO14443-4 (ISO-DEP) の DESFire (issue #105)。
@@ -746,6 +762,13 @@ fn run(
 
             // 確定窓の経過チェック (A の後)。いちばん重い B に入る前に発火できる
             deliver(tap_gate.poll(now_ms()), &status, &mut sink);
+
+            // 携帯 (HCE) への問い (ippoan/alc-app#1250)。F が読めた周にも打つので `if !got` の外。
+            // 同じスレッドで打つので、確定窓を待っている IDm の `EVT TIMECARD` はこの後に出る
+            #[cfg(feature = "hce")]
+            if carins_hold.is_none() {
+                phone::run(&mut phone_tap);
+            }
 
             if !got && !license_first && scan_bf {
                 if poll_license(&mut tap_gate, &mut sink, &mut last_license_rc) == 0 {
@@ -842,6 +865,8 @@ fn run(
 /// 手順は SELECT ×2 + ReadData (+ 継ぎ足し) の複数往復なので全体にも上限が要る —
 /// その間 TapGate の touch/poll が止まって watchdog にも効く
 const CARINS_READ_DEADLINE_MS: u64 = 2_000;
+/// 1 往復の応答待ち
+const CARINS_FWT_MS: u32 = 50;
 /// 1 フレームの受信バッファ。NFC スレッドは 8KB なので大きくしない
 const CARINS_RX_CAP: usize = 264;
 /// 車検証の hold を解く無応答時間: A が同じ uid で応答しない状態がこれだけ続いたら「離れた」
@@ -896,14 +921,15 @@ impl IsoDepA {
         Ok((IsoDepA, n as usize))
     }
 
-    /// APDU を 1 往復。`Ok(受信バイト数)` / `Err(shim の rc)`
-    fn transceive(&self, cmd: &[u8], out: &mut [u8]) -> Result<usize, i32> {
+    /// APDU を 1 往復 (`fwt_ms` = 応答待ち)。`Ok(受信バイト数)` / `Err(shim の rc)`
+    fn transceive(&self, cmd: &[u8], out: &mut [u8], fwt_ms: u32) -> Result<usize, i32> {
         let n = unsafe {
             nfc_shim_isodep_a_transceive(
                 cmd.as_ptr(),
                 cmd.len() as i32,
                 out.as_mut_ptr(),
                 out.len() as i32,
+                fwt_ms,
             )
         };
         if n < 0 {
@@ -916,6 +942,62 @@ impl IsoDepA {
 impl Drop for IsoDepA {
     fn drop(&mut self) {
         unsafe { nfc_shim_isodep_a_close() };
+    }
+}
+
+/// 携帯 (HCE) に問いを送り、署名つきの答えを `EVT PHONE` で画面へ渡す (ippoan/alc-app#1250)。
+///
+/// 画面から値 (`HCE VALUE`) を受け取っている間だけ打つ。失敗は何も出さず、打ち直さない。
+/// 値・乱数・答えはこの行だけに出す (evtlog::emit・log に渡さない)
+#[cfg(feature = "hce")]
+pub mod phone {
+    use std::sync::{Mutex, MutexGuard};
+
+    use alc_hub_core::phone_hce::{challenge, evt_line, selected, Slot, Tap, Value, SELECT};
+
+    use super::{now_ms, IsoDepA};
+
+    /// 応答待ち。携帯は OS がアプリを起こしてから答えるので、カードの 50 ms では足りない
+    const FWT_MS: u32 = 300;
+
+    static VALUE: Mutex<Slot> = Mutex::new(Slot::new());
+
+    fn slot() -> MutexGuard<'static, Slot> {
+        VALUE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// `HCE VALUE` で受けた値を持つ (RAM だけ。NVS に置かない)
+    pub fn set_value(value: Value, secs: u16) {
+        slot().set(value, secs, now_ms());
+    }
+
+    /// 値が在り、この周に打つ番なら 1 往復する。値が無ければ何も送らない
+    pub(super) fn run(tap: &mut Tap) {
+        // 期限切れの値を消すため、打つ番でなくても先に見る
+        let Some(value) = slot().get(now_ms()) else { return };
+        if !tap.due() {
+            return;
+        }
+        if let Some(line) = ask(value) {
+            alc_hub_common::hostout::line(&line);
+        }
+        tap.done(now_ms());
+    }
+
+    /// 開く → SELECT → 問い。答えの形が違えば `None`
+    fn ask(value: Value) -> Option<String> {
+        let mut nonce = [0u8; 4];
+        // SAFETY: 4 バイトの書き込み先を渡す
+        unsafe { esp_idf_svc::sys::esp_fill_random(nonce.as_mut_ptr().cast(), nonce.len()) };
+        let mut ats = [0u8; 64];
+        let mut rsp = [0u8; 64];
+        let (session, _) = IsoDepA::open(&mut ats).ok()?;
+        let n = session.transceive(&SELECT, &mut rsp, FWT_MS).ok()?;
+        if !selected(&rsp[..n]) {
+            return None;
+        }
+        let n = session.transceive(&challenge(value, nonce), &mut rsp, FWT_MS).ok()?;
+        evt_line(value, nonce, &rsp[..n])
     }
 }
 
@@ -958,7 +1040,7 @@ fn carins_exchange(session: &IsoDepA, cmd: &[u8], deadline: u64) -> Result<Vec<u
             return Err(Exchange::Link("deadline".to_string()));
         }
         let n = session
-            .transceive(&next, &mut out)
+            .transceive(&next, &mut out, CARINS_FWT_MS)
             .map_err(|rc| Exchange::Link(format!("s{rc}")))?;
         match desfire::accumulate(&mut acc, &out[..n]) {
             desfire::ReadStep::Done(data) => return Ok(data),

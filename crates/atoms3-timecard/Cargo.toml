@@ -57,7 +57,8 @@ nfc-j6 = []
 # Vein Base + Unit GPS (ippoan/alc-app#514)。PORT.A に Unit GPS をつなぎ、Unit NFC は
 # 中継基板の J6 へ移す版 — 書き込み画面の既定。旧構成 (NFC = PORT.A、`vein`) と書き込み時に
 # 選ぶ。点呼の記録に位置を付けるため、UART0 / 115200bps で NMEA を読み、`EVT GPS …` の行を USB へ出す
-vein-gps = ["vein", "porta-taken", "nfc-j6", "alc-hub-drivers/gps"]
+# 携帯 (HCE) への問い (`HCE VALUE` → `EVT PHONE`、ippoan/alc-app#1250) もこの版だけ
+vein-gps = ["vein", "porta-taken", "nfc-j6", "alc-hub-drivers/gps", "alc-hub-drivers/hce"]
 
 [build-dependencies]
 embuild = "0.33"

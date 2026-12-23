@@ -29,6 +29,7 @@
 //! | `VEIN ENROLL <id>` / `VEIN IDENTIFY [KEEP]` / `VEIN SYNC WRITE\|CLEAR …` | 照合をモジュールで行う本番の口 (`vein` feature、ippoan/alc-app#436)。行の形は docs/console-protocol.md |
 //! | `HB OK` / `HB NG <reason>` (末尾 `call=0\|1` / `grace=<秒>`) | 警告デバイスの heartbeat (`vein` feature)。**返信しない**。初回で武装し、途切れたら鳴る (main.rs の「警告デバイスを兼ねる」節) |
 //! | `HB OFF` | 監視停止 (`vein` feature)。`OK HB OFF` |
+//! | `HCE VALUE <16 桁> <1〜300>` | 携帯 (HCE) への問いに使う値と残り秒 (`vein-gps` feature、ippoan/alc-app#1250)。`OK HCE VALUE` / `ERR HCE VALUE`。答えは `EVT PHONE …` |
 //!
 //! `vein` feature の `STATUS` は行末に ` ALARM=<state>/<cause>/…` を足す (CoreS3 の host_link と同じ欄)。
 
@@ -187,6 +188,12 @@ fn handle_line(
         HostCommand::VeinTest(cmd) => vein.test(cmd),
         #[cfg(feature = "vein")]
         HostCommand::Vein(cmd) => vein.run(cmd),
+        // 携帯 (HCE) への問いに使う値。NFC のスレッドが期限まで使う (中身は応答に載せない)
+        #[cfg(feature = "vein-gps")]
+        HostCommand::HceValue { value, secs } => {
+            alc_hub_drivers::nfc::phone::set_value(value, secs);
+            println!("OK HCE VALUE");
+        }
         // 本体の LED (LP5562)。挿した複数台のどれかを見分ける試験用 (ippoan/alc-app#436)
         HostCommand::Led { r, g, b, w } => match alc_hub_drivers::es8311::set_led(r, g, b, w) {
             Ok(()) => println!("OK LED {r} {g} {b} {w}"),

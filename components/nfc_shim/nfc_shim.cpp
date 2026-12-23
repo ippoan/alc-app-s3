@@ -722,7 +722,8 @@ extern "C" int nfc_shim_isodep_a_open(uint8_t* out_ats, int ats_cap)
     return last_rc;
 }
 
-extern "C" int nfc_shim_isodep_a_transceive(const uint8_t* cmd, int cmd_len, uint8_t* out, int out_cap)
+extern "C" int nfc_shim_isodep_a_transceive(const uint8_t* cmd, int cmd_len, uint8_t* out, int out_cap,
+                                            uint32_t fwt_ms)
 {
     if (!g_ready || cmd == nullptr || cmd_len <= 0 || out == nullptr || out_cap < 2) {
         return -1;
@@ -738,10 +739,10 @@ extern "C" int nfc_shim_isodep_a_transceive(const uint8_t* cmd, int cmd_len, uin
     }
 
     auto* dep = g_nfc_a->isoDEP();
-    // FWT/WTX の方針は try_transceive_apdu_a_once と同じ
-    const m5::nfc::isodep::policy_t fast_policy{/*fwt_ms=*/50U, /*wtx_max_ms=*/2000U, /*max_retries=*/0};
+    // WTX と再送の方針は try_transceive_apdu_a_once と同じ。FWT だけ呼び出し元が決める
+    const m5::nfc::isodep::policy_t policy{/*fwt_ms=*/fwt_ms, /*wtx_max_ms=*/2000U, /*max_retries=*/0};
     uint16_t rx_len = static_cast<uint16_t>(std::min(out_cap, 0xFFFF));
-    if (!dep->transceiveAPDU(out, rx_len, cmd, static_cast<uint16_t>(cmd_len), &fast_policy)) {
+    if (!dep->transceiveAPDU(out, rx_len, cmd, static_cast<uint16_t>(cmd_len), &policy)) {
         close_a_session();  // 途中死したカードは ACTIVE で固まるので必ず落とす
         return -5;
     }

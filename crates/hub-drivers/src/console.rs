@@ -352,10 +352,13 @@ pub fn handle_common(
         //
         // `CAPS=` (できること) は**指静脈を積む build (`vein`) だけ** FLAVOR の前に足す — 他の機種の名乗りは
         // 変えない。`CANCEL` = `VEIN CANCEL` を受ける (Refs yhonda-ohishi-alc/alc-app#676)。古いファームは
-        // 付かないので、ホストは無ければ CANCEL を送らない (送ると `ERR VEIN: …`)
+        // 付かないので、ホストは無ければ CANCEL を送らない (送ると `ERR VEIN: …`)。`HCE` = `HCE VALUE` を
+        // 受けて携帯に問いを送る (`hce` feature、ippoan/alc-app#1250)
         HostCommand::Device => {
             let ver = alc_hub_common::config::firmware_version_full();
-            let caps = if cfg!(feature = "vein") {
+            let caps = if cfg!(all(feature = "vein", feature = "hce")) {
+                " CAPS=CANCEL,HCE"
+            } else if cfg!(feature = "vein") {
                 " CAPS=CANCEL"
             } else {
                 ""
