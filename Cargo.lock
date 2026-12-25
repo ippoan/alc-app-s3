@@ -80,7 +80,7 @@ dependencies = [
 
 [[package]]
 name = "alc-hub-atoms3-timecard"
-version = "0.1.8"
+version = "0.1.9"
 dependencies = [
  "alc-hub-ble",
  "alc-hub-common",
