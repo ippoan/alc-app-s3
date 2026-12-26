@@ -1,7 +1,8 @@
 //! ESP32-C6 版 Vein Station のホストコンソール (USB Serial/JTAG、行指向)。
 //!
 //! コマンドの中身はすべて共通実装 (`alc_hub_drivers::console`、正本は
-//! docs/console-protocol.md)。本機固有なのは `STATUS` だけ。
+//! docs/console-protocol.md)。本機固有なのは `STATUS` と、
+//! 携帯 (HCE) への問いに使う値を受ける `HCE VALUE` だけ。
 
 use alc_hub_common::{
     config,
@@ -13,7 +14,7 @@ use alc_hub_core::{
     protocol::{parse_line, HostCommand, HostKind},
     uplink::MIN_SYNCED_MS,
 };
-use alc_hub_drivers::console;
+use alc_hub_drivers::{console, nfc::phone};
 use anyhow::Result;
 
 /// ビルド種別の語 (`DEVICE … FLAVOR=<語>`、`OTA SERIAL` の照合)
@@ -50,6 +51,11 @@ fn handle_line(line: &str, status: &SharedStatus, settings: &Settings, pair_flag
                 config::firmware_version_full(),
                 u8::from(epoch >= MIN_SYNCED_MS),
             );
+        }
+        // 携帯 (HCE) への問いに使う値。NFC のスレッドが期限まで使う (中身は応答に載せない)
+        Some(HostCommand::HceValue { value, secs }) => {
+            phone::set_value(value, secs);
+            println!("OK HCE VALUE");
         }
         Some(other) => {
             log::debug!("console: unsupported command: {other:?}");

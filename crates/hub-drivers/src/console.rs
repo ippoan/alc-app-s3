@@ -350,7 +350,7 @@ pub fn handle_common(
         // 名乗りの側が筋 ([`HostKind::has_board`])。`FLAVOR=` (ビルド種別) は
         // **常に末尾** — ホストは 2 語目 (kind) を読み、残りは `KEY=` で拾う
         //
-        // `CAPS=` (できること) は**指静脈を積む build (`vein`) だけ** FLAVOR の前に足す — 他の機種の名乗りは
+        // `CAPS=` (できること) は**`vein` か `hce` の build だけ** FLAVOR の前に足す — 他の機種の名乗りは
         // 変えない。`CANCEL` = `VEIN CANCEL` を受ける (Refs yhonda-ohishi-alc/alc-app#676)。古いファームは
         // 付かないので、ホストは無ければ CANCEL を送らない (送ると `ERR VEIN: …`)。`HCE` = `HCE VALUE` を
         // 受けて携帯に問いを送る (`hce` feature、ippoan/alc-app#1250)
@@ -360,6 +360,8 @@ pub fn handle_common(
                 " CAPS=CANCEL,HCE"
             } else if cfg!(feature = "vein") {
                 " CAPS=CANCEL"
+            } else if cfg!(feature = "hce") {
+                " CAPS=HCE"
             } else {
                 ""
             };
