@@ -19,8 +19,8 @@ harness = false
 alc-hub-ble = { path = "../hub-ble" }
 alc-hub-common = { path = "../hub-common" }
 alc-hub-core = { path = "../hub-core" }
-# speaker は付けない — 基板に音の部品が無い
-alc-hub-drivers = { path = "../hub-drivers", features = ["nfc"] }
+# speaker は付けない — 基板に音の部品が無い。hce = 携帯への問い (`HCE VALUE` → `EVT PHONE`)
+alc-hub-drivers = { path = "../hub-drivers", features = ["nfc", "hce"] }
 anyhow = "1"
 log = "0.4"
 esp-idf-svc = { version = "0.52", default-features = false, features = [

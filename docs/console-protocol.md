@@ -54,9 +54,9 @@ Vein Station の `vein` build (`timecard`) は `VEIN` (指静脈の特徴量、�
 DEVICE <kind> VER=<version> [BOARD=<board>] [CAPS=<語>[,<語>…]] FLAVOR=<flavor>
 ```
 
-`CAPS=` (できること) は**指静脈を積む build (`vein`。`timecard-vein` / `timecard-vein-gps`) だけ**が付ける
+`CAPS=` (できること) は**指静脈を積む build (`timecard-vein` / `timecard-vein-gps`) と `timecard-c6` だけ**が付ける
 (他の機種の名乗りは変わらない)。今の語は `CANCEL` (`VEIN CANCEL` を受ける) と `HCE` (`HCE VALUE` を受ける。
-`timecard-vein-gps` だけ)。付かない古いファームに `VEIN CANCEL` を送ると `ERR VEIN: …` が返るので、ホストは
+`timecard-vein-gps` と `timecard-c6`)。付かない古いファームに `VEIN CANCEL` を送ると `ERR VEIN: …` が返るので、ホストは
 `CAPS` に語が無ければその命令を送らない。
 `FLAVOR=` は常に末尾。
 
@@ -222,7 +222,7 @@ ippoan/vein-match#20)。**モジュールは実機で未確認** — 手順は
 | `VEIN TEST BAUD <0〜4>` | **試験用**。モジュールの UART の速度を番号 (0=9600 1=19200 2=38400 3=57600 4=115200) で書き (SET_BAUDRATE `0x06`、§2.2.6)、端末の側も同じ速度に切り替えて接続し直す。成功: `VEIN TEST BAUD OK BAUD=<bps>`。新しい速度で答えなければ端末の側を元に戻し、速度を探し直して `ERR VEIN <reason>`。形が違えば `ERR VEIN: BAUD <0〜4> です (…)`。**モジュールは速度を電源を切っても覚えている** (2026-11-04 実機)。端末は起動時に速度を探し (115200 → 57600 → 38400 …)、115200 でなければ 115200 に切り替える (`EVT VEIN BAUD 115200 FROM <bps>`。切り替えられなければ `EVT VEIN BAUD <bps> KEPT <reason>`)。8 KB の記録の読み出しは 57600 で 2.3 秒、115200 で 1.5 秒。**115200 にした機体に、この切り替えを持たない古いファームを入れると指静脈と話せない** (新しいファームに戻せば直る) |
 | `VEIN TEST CAPACITY` | **試験用**。登録ユーザー数と登録できる上限を GET_ENROLL_INFO (`0x14`、§2.2.18、送る `bData` 無し) で読む。成功: `VEIN TEST CAPACITY USERS=<bData[1..5] LE> MAX=<bData[9..13] LE>`、失敗: `ERR VEIN <reason>`。引数を付けると `ERR VEIN: CAPACITY に引数は要りません`。生体データは含まない。**応答の読み方は仕様書どおりで、WS-FVS10 の実機では未確認** |
 | `VEIN TEST CLEAR <id>` | **試験用**。ID `<id>` の登録を消す (CLEAR_ENROLL)。成功: `VEIN TEST CLEARED <id>`、失敗: `ERR VEIN <reason>` (未登録の ID はモジュールの失敗コードがそのまま `RC=…` で返る) |
-| `HCE VALUE <16 桁> <1〜300>` | **携帯 (HCE) への問いに使う値** (`vein-gps` だけ、ippoan/alc-app#1250。`DEVICE` の `CAPS` に `HCE` がある機体にだけ送る)。値は小文字の 16 進ちょうど 16 桁、2 つ目は残り秒。成功: `OK HCE VALUE`、桁・大文字・秒の範囲が違えば `ERR HCE VALUE` (どちらも中身を載せない)。RAM だけに持ち、残り秒を過ぎるか再起動で消える。送り直すと置き換わる。**値を持つ間だけ**、携帯らしい応答 (Type-B が免許証以外・FeliCa・Type-A の乱数 UID) があった周に ISO-DEP で 2 往復する。1 回置くごとに 1 回だけで、失敗しても打ち直さず何も出さない (応答が 1 秒途切れたら次の 1 回)。答えは下の `EVT PHONE` |
+| `HCE VALUE <16 桁> <1〜300>` | **携帯 (HCE) への問いに使う値** (`vein-gps` と `timecard-c6`、ippoan/alc-app#1250。`DEVICE` の `CAPS` に `HCE` がある機体にだけ送る)。値は小文字の 16 進ちょうど 16 桁、2 つ目は残り秒。成功: `OK HCE VALUE`、桁・大文字・秒の範囲が違えば `ERR HCE VALUE` (どちらも中身を載せない)。RAM だけに持ち、残り秒を過ぎるか再起動で消える。送り直すと置き換わる。**値を持つ間だけ**、携帯らしい応答 (Type-B が免許証以外・FeliCa・Type-A の乱数 UID) があった周に ISO-DEP で 2 往復する。1 回置くごとに 1 回だけで、失敗しても打ち直さず何も出さない (応答が 1 秒途切れたら次の 1 回)。答えは下の `EVT PHONE` |
 
 **ID の分け方** (モジュールの上限は 100 人): **1** = 読み取り (`VEIN CAPTURE`) の作業用 / **2〜9** = 試験 (`VEIN TEST ENROLL\|VERIFY\|CLEAR`) / **10〜100** = 本番 (`VEIN ENROLL` / `VEIN SYNC …`)。確認タブの試験が本番の登録を上書きしないよう重ねない。`VEIN IDENTIFY` (VERIFY 0) は ID を取らず、登録済み全員から探す。
 
