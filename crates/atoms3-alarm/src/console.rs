@@ -1,8 +1,8 @@
 //! 警告デバイスのホストコンソール (USB Serial/JTAG、行指向)。
 //!
 //! 読み出しスレッドと機種非依存のコマンド (PING / HEAP / LOG / AUTH / WS) は
-//! `alc_hub_drivers::console` が持つ。ここに書くのは**本機固有の 2 分岐だけ**
-//! (`HB` と `STATUS`)。**他機から丸写ししないこと** — とくに `AUTH SET`
+//! `alc_hub_drivers::console` が持つ。ここに書くのは**本機固有の 3 分岐だけ**
+//! (`HB`・`STATUS`・`HCE VALUE`)。**他機から丸写ししないこと** — とくに `AUTH SET`
 //! (device credential を NVS へ書く口) を機種ごとに増やすと provisioning が割れる。
 //!
 //! # 対応コマンド (キオスク → 端末)
@@ -14,6 +14,7 @@
 //! | `PING` | 疎通確認 (`PONG` 応答、共通実装) |
 //! | `HEAP` / `HEAP DUMP` / `LOG DUMP` | ヒープ概況 / 詳細 / 直近ログ (共通実装) |
 //! | `OTA SERIAL <size> alarm` / `OTA CONFIRM` | シリアル OTA (共通実装 `handle_ota_serial`、Refs ippoan/alc-app#425)。`<flavor>` は `DEVICE` の `FLAVOR=` と同じ `alarm` |
+//! | `HCE VALUE <16 桁> <1〜300>` | かざした携帯に聞くときの値 (`OK HCE VALUE`)。答えは `EVT PHONE …` (Refs ippoan/alc-app#1250) |
 //!
 //! 本機で意味を持たないもの (QR / MEASURE / BLE / 印刷 / `OTA <url>` / Wi-Fi) は
 //! `ERR UNSUPPORTED (alarm)` を返す。ネットワークを持たないので、更新は USB の
@@ -39,7 +40,7 @@ use alc_hub_common::{config, settings::Settings, status::SharedStatus};
 // 渡す手続きは共通実装。**CoreS3 も同じものを通る** (issue #187)
 use alc_hub_core::alarm::SharedMonitor;
 use alc_hub_core::protocol::{parse_line, HostCommand, HostKind};
-use alc_hub_drivers::{alarm, console};
+use alc_hub_drivers::{alarm, console, nfc::phone};
 use anyhow::Result;
 
 pub fn start(monitor: SharedMonitor, status: SharedStatus, settings: Settings) -> Result<()> {
@@ -108,6 +109,11 @@ fn handle_line(line: &str, monitor: &SharedMonitor, status: &SharedStatus, setti
                     config::firmware_version_full()
                 );
             });
+        }
+        // 携帯 (HCE) への問いに使う値。NFC のスレッドが期限まで使う (中身は応答に載せない)
+        HostCommand::HceValue { value, secs } => {
+            phone::set_value(value, secs);
+            println!("OK HCE VALUE");
         }
         // 本機で意味を持たないコマンド (画面遷移 / 測定 / BLE / 印刷 / `OTA <url>` / Wi-Fi)
         other => {

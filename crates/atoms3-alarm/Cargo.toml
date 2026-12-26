@@ -26,8 +26,9 @@ alc-hub-core = { path = "../hub-core" }
 # 運行管理者が席でカードをかざすと `EVT NFC_LOGIN` を USB へ出す (**打刻ではない**)。
 # Unit NFC は**付いていれば読む**任意の部品で、無い機体も同じファームで動く
 # (main.rs の「Unit NFC」節)。nfc を付けたぶん components/ の C++
-# (M5Unit-NFC + nfc_shim) と legacy I2C 衝突回避の sdkconfig を抱える
-alc-hub-drivers = { path = "../hub-drivers", features = ["nfc", "speaker"] }
+# (M5Unit-NFC + nfc_shim) と legacy I2C 衝突回避の sdkconfig を抱える。
+# hce = かざした携帯の社員アプリに聞く (`HCE VALUE` → `EVT PHONE`、Refs ippoan/alc-app#1250)
+alc-hub-drivers = { path = "../hub-drivers", features = ["nfc", "speaker", "hce"] }
 anyhow = "1"
 log = "0.4"
 esp-idf-svc = { version = "0.52", default-features = false, features = [
