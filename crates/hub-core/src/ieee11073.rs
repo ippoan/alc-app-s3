@@ -42,10 +42,14 @@ pub fn parse_temperature(data: &[u8]) -> Option<Temperature> {
 }
 
 /// 7 バイトのタイムスタンプ (年 LE 2, 月, 日, 時, 分, 秒) を
-/// YYYYMMDDHHMMSS 形式の u64 (比較用) に詰める。バイト不足は None
+/// YYYYMMDDHHMMSS 形式の u64 (比較用) に詰める。バイト不足は None。年が 0 (規格では「不明」) も
+/// None — オムロンのチューブレス機は日時が未設定だと全部 0 で送る (2026-12-27 実機)
 fn parse_timestamp(data: &[u8], offset: usize) -> Option<u64> {
     let b = data.get(offset..offset + 7)?;
     let year = u64::from(b[0]) | (u64::from(b[1]) << 8);
+    if year == 0 {
+        return None;
+    }
     Some(
         year * 10_000_000_000
             + u64::from(b[2]) * 100_000_000
@@ -264,5 +268,19 @@ mod tests {
         let bp = parse_blood_pressure(&[0x01, 16, 0, 8, 0, 0, 0]).unwrap();
         assert!(approx(bp.systolic, 120.01));
         assert!(approx(bp.diastolic, 60.0));
+    }
+
+    #[test]
+    fn blood_pressure_with_unset_clock_has_no_timestamp() {
+        // 日時が未設定の実機の記録 (120/76 脈拍 94)
+        let raw = [
+            0x16, 0x78, 0, 0x4c, 0, 0x5a, 0, 0, 0, 0, 0, 0, 0, 0, 0x5e, 0, 0x01, 0,
+        ];
+        let bp = parse_blood_pressure(&raw).unwrap();
+        assert_eq!(
+            (bp.systolic, bp.diastolic, bp.pulse),
+            (120.0, 76.0, Some(94.0))
+        );
+        assert_eq!(bp.timestamp, None);
     }
 }

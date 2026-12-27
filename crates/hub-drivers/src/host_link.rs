@@ -439,7 +439,8 @@ fn handle_line(
         }
         // BLE 再ペアリング: ボンド消去を BLE スレッドへ依頼 (血圧計の暗号化復旧)。
         // 実際の消去と EVT PAIR_CLEARED 出力は ble タスク側で行う
-        HostCommand::BlePair => {
+        HostCommand::BlePair { epoch_s } => {
+            crate::console::set_clock_if_unsynced(epoch_s);
             pair_flag.store(true, core::sync::atomic::Ordering::SeqCst);
             println!("OK PAIR");
         }

@@ -137,7 +137,11 @@ pub enum HostCommand {
     /// 保存済み Wi-Fi 設定での接続テスト (結果は `EVT WIFI_TEST ...`)
     WifiTest,
     /// BLE の全ボンド消去 → 次接続で再ペアリング (血圧計の暗号化接続復旧)
-    BlePair,
+    ///
+    /// `epoch_s` はホストの時計 (Unix 秒、省略可)。時計の無い機が血圧計の日時を合わせるのに使う
+    BlePair {
+        epoch_s: Option<u64>,
+    },
     /// BLE ループの生存確認 (`BLE PONG …`、[`crate::device::ble_pong_line`])。
     /// 血圧の画面が 1 秒ごとに送り、BLE だけが止まった回を見つける
     BlePing,
@@ -813,10 +817,14 @@ pub fn parse_line(line: &str, default_qr_timeout_ms: u64) -> Result<Option<HostC
                 None => return Err("ERR HCE VALUE".into()),
             }
         }
-        // `PAIR` または `BLE PAIR`
-        "PAIR" => HostCommand::BlePair,
+        // `PAIR [<Unix 秒>]` または `BLE PAIR [<Unix 秒>]`。読めない時刻は無いものとして扱う
+        "PAIR" => HostCommand::BlePair {
+            epoch_s: it.next().and_then(|s| s.parse().ok()),
+        },
         "BLE" => match it.next().map(|s| s.to_ascii_uppercase()).as_deref() {
-            Some("PAIR") => HostCommand::BlePair,
+            Some("PAIR") => HostCommand::BlePair {
+                epoch_s: it.next().and_then(|s| s.parse().ok()),
+            },
             Some("PING") => HostCommand::BlePing,
             _ => return Err("ERR BLE: PAIR|PING が必要です".into()),
         },
@@ -1236,8 +1244,15 @@ mod tests {
 
     #[test]
     fn ble_pair() {
-        assert_eq!(parse_line("PAIR", T), Ok(Some(HostCommand::BlePair)));
-        assert_eq!(parse_line("ble pair", T), Ok(Some(HostCommand::BlePair)));
+        let pair = |epoch_s| Ok(Some(HostCommand::BlePair { epoch_s }));
+        assert_eq!(parse_line("PAIR", T), pair(None));
+        assert_eq!(parse_line("ble pair", T), pair(None));
+        assert_eq!(parse_line("PAIR 1798337052", T), pair(Some(1_798_337_052)));
+        assert_eq!(
+            parse_line("BLE PAIR 1798337052", T),
+            pair(Some(1_798_337_052))
+        );
+        assert_eq!(parse_line("PAIR x", T), pair(None));
         assert_eq!(parse_line("BLE PING", T), Ok(Some(HostCommand::BlePing)));
         assert_eq!(parse_line("ble ping", T), Ok(Some(HostCommand::BlePing)));
         assert!(parse_line("BLE", T).is_err());
