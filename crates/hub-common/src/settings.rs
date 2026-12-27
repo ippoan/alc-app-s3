@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use alc_hub_core::bp_bonds::{self, BpBond};
 use alc_hub_core::cfg::{DeviceConfig, WifiConfig};
 use alc_hub_core::protocol::{valid_rotation, Bus5vMode};
 use anyhow::Result;
@@ -62,12 +63,13 @@ const KEY_OMRON_BP: &str = "omron_bp";
 /// あいだも NVS の値は消えていないので、現場が設定した `OFF` (=2) が残っている
 /// 端末がある (#254)
 const KEY_BUS5V: &str = "bus5v";
-/// 血圧計としてボンドした機器のアドレス (NimBLE native の little endian 6 B、
-/// Refs #249)。**真偽値ではない** — 「血圧計がボンドされているか」は、この記録が
+/// 血圧計としてボンドした機器の一覧 (形は [`alc_hub_core::bp_bonds`]、Refs #249)。**真偽値ではない** — 「血圧計がボンドされているか」は、この記録が
 /// NimBLE のボンド一覧にまだ居るかで毎回決める
-/// ([`alc_hub_core::device::bp_bonded`])。`OMRON BP ON|OFF` (意思設定) とは別物で、
+/// ([`alc_hub_core::bp_bonds::any_bonded`])。`OMRON BP ON|OFF` (意思設定) とは別物で、
 /// こちらは**観測された**ボンド状態を答えるためだけに在る (`AUTH SIGNBP`)
-const KEY_BP_BOND: &str = "bp_bond";
+const KEY_BP_BONDS: &str = "bp_bonds";
+/// 1 台だけを覚えていた前の版の記録 (アドレス 6 B)。読むだけで、書くときに消す
+const KEY_BP_BOND_OLD: &str = "bp_bond";
 
 #[derive(Clone)]
 pub struct Settings {
@@ -472,27 +474,35 @@ impl Settings {
         Ok(())
     }
 
-    /// 血圧計としてボンドした機器のアドレス (little endian 6 B)。未記録は None。
-    /// 血圧計かどうかは**ペアリングの時点で** `match_target` が確定させている
-    /// (Refs #249)
-    pub fn bp_bond_addr(&self) -> Option<[u8; 6]> {
-        let nvs = self.nvs.lock().ok()?;
-        let mut buf = [0u8; 6];
-        let got = nvs.get_blob(KEY_BP_BOND, &mut buf).ok()??;
-        (got.len() == 6).then_some(buf)
+    /// 血圧計としてボンドした機器の一覧。血圧計かどうかは**ペアリングの時点で**
+    /// `match_target` が確定させている (Refs #249)
+    pub fn bp_bonds(&self) -> Vec<BpBond> {
+        let Ok(nvs) = self.nvs.lock() else {
+            return Vec::new();
+        };
+        let mut buf = [0u8; bp_bonds::ENCODED_MAX];
+        if let Ok(Some(raw)) = nvs.get_blob(KEY_BP_BONDS, &mut buf) {
+            return bp_bonds::decode(raw);
+        }
+        let mut addr = [0u8; 6];
+        match nvs.get_blob(KEY_BP_BOND_OLD, &mut addr).map(|got| got.map(<[u8]>::len)) {
+            Ok(Some(6)) => vec![BpBond {
+                addr,
+                model: String::new(),
+            }],
+            _ => Vec::new(),
+        }
     }
 
-    /// 血圧計としてボンドした機器のアドレスを記録する (ペアリング成功時)
-    pub fn set_bp_bond_addr(&self, addr: &[u8; 6]) -> Result<()> {
+    /// 一覧を書く。空なら記録ごと消す
+    pub fn set_bp_bonds(&self, list: &[BpBond]) -> Result<()> {
         let nvs = self.nvs.lock().expect("settings nvs lock");
-        nvs.set_blob(KEY_BP_BOND, addr)?;
-        Ok(())
-    }
-
-    /// 記録を消す (`PAIR` = 全ボンド消去に合わせる)。未記録でも成功扱い
-    pub fn clear_bp_bond_addr(&self) -> Result<()> {
-        let nvs = self.nvs.lock().expect("settings nvs lock");
-        nvs.remove(KEY_BP_BOND)?;
+        if list.is_empty() {
+            nvs.remove(KEY_BP_BONDS)?;
+        } else {
+            nvs.set_blob(KEY_BP_BONDS, &bp_bonds::encode(list))?;
+        }
+        nvs.remove(KEY_BP_BOND_OLD)?;
         Ok(())
     }
 

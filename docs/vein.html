@@ -154,9 +154,9 @@
                 <div class="bp-actions"><button id="bp-on" class="bp-btn" type="button">血圧計を使う</button></div></li>
             <li><strong>血圧計をペアリング</strong> — 先に<strong>血圧計をペアリング待ち</strong>
                 (オムロンは Bluetooth ボタン長押しで <code>-P-</code> 点滅) にしてから押します。
-                <strong>押すたびに本体のボンド情報を消して</strong> 120 秒の受付を開き、
+                120 秒の受付を開き、
                 その間に見つけたペアリング待ちの血圧計と組みます。
-                成立したら押し直さないでください (組んだボンドを消してしまいます)。
+                登録は<strong>機種ごとに 1 台</strong>です。同じ機種を組むと前の 1 台と入れ替わり、別の機種の登録は残ります。
                 <div class="bp-actions"><button id="bp-pair" class="bp-btn pair" type="button">血圧計をペアリング</button></div></li>
         </ol>
         <p id="bp-result" class="bp-result" aria-live="polite"></p>
@@ -169,7 +169,7 @@
                 <li>シリアルに <code>OMRON BP ON</code> を送る (<code>OK OMRON BP=1</code> が返る)。
                     <code>OMRON STATUS</code> で今の設定 (<code>OMRON BP=1</code> / <code>OMRON BP=0</code>) を確かめられます</li>
                 <li>血圧計を<strong>ペアリング待ち</strong>にしてから <code>PAIR</code> を送る。
-                    <code>EVT PAIR_CLEARED</code> → <code>EVT PAIR_ARMED &lt;秒&gt;</code> →
+                    <code>EVT PAIR_ARMED &lt;秒&gt;</code> →
                     <code>EVT PAIR_OK</code> で成立です
                     (<code>EVT PAIR_ERR</code> / <code>EVT PAIR_TIMEOUT</code> は失敗)</li>
                 <li>測定すると <code>{"type":"blood_pressure",…}</code> がシリアルに出ます</li>
@@ -178,7 +178,7 @@
         <div class="warning">
             <h3>ボンドは起動時に消えません</h3>
             <p>一度ペアリングすれば NVS に残るので、再起動のたびに操作は要りません。
-               消えるのは <code>PAIR</code> を明示的に送ったとき (「血圧計をペアリング」ボタンも同じ) と、
+               消えるのは <code>PAIR CLEAR</code> を送ったときと、
                <strong>Erase 付きで書き込み直したとき</strong>です。
                <strong>機器を入れ替えたときは <code>PAIR</code> をやり直してください。</strong></p>
         </div>
@@ -236,8 +236,8 @@
                 let lastSend = Date.now();
                 let buf = '';
                 // 1 行でも返ってきたら端末は生きている = 再送しない。
-                // PAIR のように「押すたびにボンドを消す」コマンドを再送すると、
-                // 成立した直後のボンドを消してしまう
+                // PAIR のように状態を変えるコマンドを再送すると、
+                // 成立した直後に受付を開き直してしまう
                 let sawRow = false;
                 try {
                     while (Date.now() < deadline) {
@@ -267,7 +267,7 @@
             }
         }
 
-        // 押している間は 2 つとも止める。PAIR は押すたびにボンドを消すので、連打・二重押しをさせない
+        // 押している間は 2 つとも止める。PAIR は押すたびに受付を開き直すので、連打・二重押しをさせない
         async function bpRun(fn) {
             bpButtons.forEach((b) => { b.disabled = true; });
             try { await fn(); }
@@ -295,10 +295,10 @@
             }
         }));
 
-        // 2. 血圧計をペアリング: PAIR → EVT PAIR_CLEARED → EVT PAIR_ARMED <秒> → EVT PAIR_OK
+        // 2. 血圧計をペアリング: PAIR → EVT PAIR_ARMED <秒> → EVT PAIR_OK
         document.getElementById('bp-pair').addEventListener('click', () => bpRun(async () => {
-            bpOut.textContent = 'ポート選択 → ペアリング情報を消去中...';
-            // 端末はボンドを消したあと一定時間だけ「ペアリング受付」を開き、
+            bpOut.textContent = 'ポート選択 → ペアリングの受付を開いています...';
+            // 端末は一定時間だけ「ペアリング受付」を開き、
             // その間に見つけたペアリング待ちの血圧計とだけ組む。
             // 受付 (EVT PAIR_ARMED) を出してから結果が出るまで待つ
             const row = await serialCommand(

@@ -551,8 +551,8 @@
             let lastSend = Date.now();
             let buf = '';
             // 1 行でも返ってきたら端末は生きている = 再送しない。
-            // PAIR のように「押すたびにボンドを消す」コマンドを再送すると、
-            // 成立した直後のボンドを消してしまう
+            // PAIR のように状態を変えるコマンドを再送すると、
+            // 成立した直後に受付を開き直してしまう
             let sawRow = false;
             try {
                 while (Date.now() < deadline) {
@@ -632,8 +632,8 @@
 
         document.getElementById('ble-pair').addEventListener('click', async () => {
             try {
-                cfgOut.textContent = 'ポート選択 → ペアリング情報を消去中...';
-                // 端末はボンドを消したあと一定時間だけ「ペアリング受付」を開き、
+                cfgOut.textContent = 'ポート選択 → ペアリングの受付を開いています...';
+                // 端末は一定時間だけ「ペアリング受付」を開き、
                 // その間に見つけたペアリング待ちの血圧計とだけ組む。
                 // 受付 (EVT PAIR_ARMED) を出してから結果が出るまで待つ
                 const row = await serialCommand(

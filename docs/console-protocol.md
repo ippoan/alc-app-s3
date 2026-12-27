@@ -182,8 +182,8 @@ scan や GATT の待ちが戻らなくなる止まり方そのものは直して
 | コマンド | `handle_omron` / `handle_pair` (BLE 血圧計を積む機だけ) |
 |---|---|
 | `OMRON BP ON\|OFF` / `OMRON STATUS` | Omron 血圧計 (HEM-6231T) を拾うか。呼ぶのは `cores3` / `timecard` / `bp-station` |
-| `PAIR [<Unix 秒>]` | BLE 全ボンド消去 → 再ペアリング受付。同上 3 機種。時刻を添えると、時計がまだ合っていない機はその時刻に合わせ、日時が未設定の Omron 血圧計にペアリングのついでに日時を入れる (`EVT OMRON_PAIR clock ok\|kept\|nohost\|layout\|err`)。古いファームは時刻を無視する |
-| `BP UNBOND` | 血圧計として記録した 1 台分のボンドだけを外す依頼 (Refs ippoan/alc-app#401)。応答は `OK BP UNBOND` (受理 = BLE ループへ依頼を出した) / `ERR BP UNBOND: busy` (OTA 中・点呼中で断った)。結果は `EVT BP_UNBOND ok\|none\|err` で**非同期に**出る (BLE ループの次の周で処理するので `OK` の直後とは限らない)。`PAIR` との違い = 他の機器のボンドは残し、ペアリング受付も開かない。**`cores3` だけ** (CoreS3 固有分 `host_link.rs` が捌く。他機は `ERR UNSUPPORTED (<kind>)`) |
+| `PAIR [CLEAR] [<Unix 秒>]` | 血圧計のペアリングの受付を開く。同上 3 機種。登録は**機種ごとに 1 台**で、同じ機種を組むと前の 1 台と入れ替わり、別の機種の登録は残る (最大 8 台)。`CLEAR` を付けると先に BLE の全ボンドを消す (復旧用。古いファームは付けなくても全部消す)。時刻を添えると、時計がまだ合っていない機はその時刻に合わせ、日時が未設定の Omron 血圧計にペアリングのついでに日時を入れる (`EVT OMRON_PAIR clock ok\|kept\|nohost\|layout\|err`)。古いファームは時刻を無視する |
+| `BP UNBOND` | 登録した血圧計のボンドを全部外す依頼 (Refs ippoan/alc-app#401)。応答は `OK BP UNBOND` (受理 = BLE ループへ依頼を出した) / `ERR BP UNBOND: busy` (OTA 中・点呼中で断った)。結果は `EVT BP_UNBOND ok\|none\|err` で**非同期に**出る (BLE ループの次の周で処理するので `OK` の直後とは限らない)。`PAIR CLEAR` との違い = 体温計などのボンドは残し、ペアリング受付も開かない。**`cores3` だけ** (CoreS3 固有分 `host_link.rs` が捌く。他機は `ERR UNSUPPORTED (<kind>)`) |
 | `CRASH TEST abort\|fault` | **開発用ビルド (`FLAVOR=cores3-dev`) の `cores3` だけ**が受ける試験の口 (Refs ippoan/alc-app#403)。`OK CRASH TEST <種類>` を返してから、C の `abort()` を呼ぶ (`abort`) / 不正な番地へ書き込んで CPU 例外を起こし (`fault`)、**わざと落ちて再起動する**。次の起動で `EVT BOOT reset=panic` の前後に `EVT CRASH_INFO …` (README の送信イベントの表) が出ることを確かめるためのもの。ほかの引数は `ERR CRASH TEST`。ほかのビルド・機種はこの口を持たず、今までどおり `ERR 不明なコマンド: CRASH` |
 
 指静脈 (Vein Station の `vein` build = `timecard` + `--features vein`、

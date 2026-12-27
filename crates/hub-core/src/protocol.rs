@@ -136,10 +136,12 @@ pub enum HostCommand {
     CfgSet { json: String },
     /// 保存済み Wi-Fi 設定での接続テスト (結果は `EVT WIFI_TEST ...`)
     WifiTest,
-    /// BLE の全ボンド消去 → 次接続で再ペアリング (血圧計の暗号化接続復旧)
+    /// 血圧計のペアリングの受付を開く。登録は機種ごとに 1 台で、同じ機種だけを入れ替える
+    /// ([`crate::bp_bonds`])。`clear` は先に BLE の全ボンドを消す (暗号化接続の復旧)
     ///
     /// `epoch_s` はホストの時計 (Unix 秒、省略可)。時計の無い機が血圧計の日時を合わせるのに使う
     BlePair {
+        clear: bool,
         epoch_s: Option<u64>,
     },
     /// BLE ループの生存確認 (`BLE PONG …`、[`crate::device::ble_pong_line`])。
@@ -471,6 +473,19 @@ pub fn valid_hb_reason(s: &str) -> bool {
 /// 画面向きとして有効な角度か
 pub fn valid_rotation(deg: u16) -> bool {
     matches!(deg, 0 | 90 | 180 | 270)
+}
+
+/// `PAIR` の後ろ (`[CLEAR] [<Unix 秒>]`)
+fn ble_pair<'a>(mut args: impl Iterator<Item = &'a str>) -> HostCommand {
+    let mut arg = args.next();
+    let clear = arg.is_some_and(|a| a.eq_ignore_ascii_case("CLEAR"));
+    if clear {
+        arg = args.next();
+    }
+    HostCommand::BlePair {
+        clear,
+        epoch_s: arg.and_then(|a| a.parse().ok()),
+    }
 }
 
 /// 1 行を解析する。
@@ -817,14 +832,10 @@ pub fn parse_line(line: &str, default_qr_timeout_ms: u64) -> Result<Option<HostC
                 None => return Err("ERR HCE VALUE".into()),
             }
         }
-        // `PAIR [<Unix 秒>]` または `BLE PAIR [<Unix 秒>]`。読めない時刻は無いものとして扱う
-        "PAIR" => HostCommand::BlePair {
-            epoch_s: it.next().and_then(|s| s.parse().ok()),
-        },
+        // `PAIR [CLEAR] [<Unix 秒>]` または `BLE PAIR …`。読めない時刻は無いものとして扱う
+        "PAIR" => ble_pair(it),
         "BLE" => match it.next().map(|s| s.to_ascii_uppercase()).as_deref() {
-            Some("PAIR") => HostCommand::BlePair {
-                epoch_s: it.next().and_then(|s| s.parse().ok()),
-            },
+            Some("PAIR") => ble_pair(it),
             Some("PING") => HostCommand::BlePing,
             _ => return Err("ERR BLE: PAIR|PING が必要です".into()),
         },
@@ -1244,7 +1255,12 @@ mod tests {
 
     #[test]
     fn ble_pair() {
-        let pair = |epoch_s| Ok(Some(HostCommand::BlePair { epoch_s }));
+        let pair = |epoch_s| {
+            Ok(Some(HostCommand::BlePair {
+                clear: false,
+                epoch_s,
+            }))
+        };
         assert_eq!(parse_line("PAIR", T), pair(None));
         assert_eq!(parse_line("ble pair", T), pair(None));
         assert_eq!(parse_line("PAIR 1798337052", T), pair(Some(1_798_337_052)));
@@ -1253,6 +1269,14 @@ mod tests {
             pair(Some(1_798_337_052))
         );
         assert_eq!(parse_line("PAIR x", T), pair(None));
+        let clear = |epoch_s| {
+            Ok(Some(HostCommand::BlePair {
+                clear: true,
+                epoch_s,
+            }))
+        };
+        assert_eq!(parse_line("PAIR CLEAR", T), clear(None));
+        assert_eq!(parse_line("pair clear 1798337052", T), clear(Some(1_798_337_052)));
         assert_eq!(parse_line("BLE PING", T), Ok(Some(HostCommand::BlePing)));
         assert_eq!(parse_line("ble ping", T), Ok(Some(HostCommand::BlePing)));
         assert!(parse_line("BLE", T).is_err());

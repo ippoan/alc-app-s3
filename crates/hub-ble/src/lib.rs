@@ -49,6 +49,7 @@ use std::task::{Poll, Waker};
 use std::time::Duration;
 
 use alc_hub_core::{
+    bp_bonds::{self, BpBond},
     device::{
         conn_evt_name, conn_params_evt, match_device_name, omron_addr_from_name, omron_adv,
         omron_adv_from_mfg, should_remember_bp_bond, BpBondSite, DeviceKind, OmronAdv,
@@ -65,7 +66,7 @@ use esp32_nimble::{
 use esp_idf_svc::hal::{delay::FreeRtos, task::block_on};
 use esp_idf_svc::timer::EspTaskTimerService;
 
-use alc_hub_common::control::{BpUnbondFlag, PairFlag};
+use alc_hub_common::control::{BpUnbondFlag, PairFlag, PAIR_CLEAR, PAIR_NONE};
 use alc_hub_common::measurement::Measurement;
 use alc_hub_common::settings::Settings;
 use alc_hub_common::status::{epoch_ms, now_ms, SharedStatus};
@@ -86,6 +87,10 @@ const TEMPERATURE_MEASUREMENT: u16 = 0x2A1C;
 const BLOOD_PRESSURE_MEASUREMENT: u16 = 0x2A35;
 const CURRENT_TIME_SERVICE: u16 = 0x1805;
 const CURRENT_TIME: u16 = 0x2A2B;
+const GAP_SERVICE: u16 = 0x1800;
+const GAP_DEVICE_NAME: u16 = 0x2A00;
+/// 機種を読むのを待つ上限
+const MODEL_READ_TIMEOUT_MS: u64 = 2_000;
 
 /// Omron の company id (Bluetooth SIG)。本体の広告のメーカーデータに載る
 const OMRON_COMPANY_ID: u16 = 0x020E;
@@ -214,6 +219,7 @@ const LOOP_MAX_MS: u64 = SCAN_DURATION_MS as u64
     + OMRON_SESSION_TIMEOUT_MS
     + OMRON_PROGRAM_MODE_TRIES as u64 * OMRON_PROGRAM_MODE_WAIT_MS
     + OMRON_SET_KEY_WAIT_MS
+    + MODEL_READ_TIMEOUT_MS
     + OMRON_CLOCK_BUDGET_MS
     + OMRON_PAIR_LINGER_MS;
 // 拍のしきい値は 1 周の最長の 2 倍以上を保つ。上の定数を伸ばしたら
@@ -297,10 +303,10 @@ async fn task(
     // ペアリングを終えた Omron 機 (アドレス, 終了時刻)。OMRON_PAIRED_BACKOFF_MS の間は
     // ペアリング待ちの広告に接続しない (送信広告には接続する)
     let mut paired_backoff: Vec<(BLEAddress, u64)> = Vec::new();
-    // 血圧計としてボンドした機器のアドレス (NVS `bp_bond` の写し。Refs #249)。
+    // 血圧計としてボンドした機器の一覧 (NVS `bp_bonds` の写し。機種ごとに 1 台。Refs #249)。
     // **真偽ではなくアドレスだけ**を持ち、現在値はボンド一覧と突き合わせて毎回決める。
     // 手元に持つのは、スキャン 1 周ごとに NVS を読みに行かないため
-    let mut bp_bond_rec = settings.bp_bond_addr();
+    let mut bp_bond_rec = settings.bp_bonds();
     // ホストへ出した直近の値 (変化したときだけ 1 行出す)。None = 未出力
     let mut last_bp: Option<bool> = None;
     // 「未ボンド」の内訳の直近値 `(記録が在るか, ボンド一覧に居るか)` (Refs #252)。
@@ -328,8 +334,8 @@ async fn task(
             })
             .unwrap_or(false);
 
-        // 血圧計 1 台分のボンドを外す要求 (WS 下り command `bp_unbond`、Refs ippoan/alc-app#401)。
-        // `PAIR` と違い、他の機器のボンドは残し、ペアリング受付も開かない。
+        // 登録した血圧計のボンドを外す要求 (WS 下り command `bp_unbond`、Refs ippoan/alc-app#401)。
+        // `PAIR CLEAR` と違い、体温計などのボンドは残し、ペアリング受付も開かない。
         // ここは接続の外 (前の周の接続は切れている) なので delete_bond で切断は起きない。
         // Wi-Fi 待ちの間も受ける。OTA 中は依頼を立てたまま残し、終わった周で処理する
         if !ota_active && bp_unbond_flag.swap(false, Ordering::SeqCst) {
@@ -341,7 +347,7 @@ async fn task(
         // 真偽を NVS には持たず、記録したアドレスがボンド一覧にまだ居るかで毎回決める。
         // 下の pause より前に置く — 後ろだと、pause の間に外したボンドが
         // `HubStatus` に「ボンド済み」のまま残る
-        let (bp_rec, bp) = bp_bond_parts(bp_bond_rec);
+        let (bp_rec, bp) = bp_bond_parts(&bp_bond_rec);
         if let Ok(mut st) = status.lock() {
             st.bp_bonded = bp;
             st.bp_read = true;
@@ -374,9 +380,17 @@ async fn task(
             continue;
         }
 
-        // 再ペアリング要求: 保存済みボンドを全消去する。壊れた/古いボンドが
-        // 血圧計の暗号化接続を妨げている場合の復旧手段 (Pages のペアリングボタン)
-        if pair_flag.swap(false, Ordering::SeqCst) {
+        // ペアリングの要求。今の登録は残し、同じ機種だけを成立した後で入れ替える
+        // ([`remember_bp_bond`])。`PAIR CLEAR` は先に保存済みボンドを全消去する —
+        // 壊れた/古いボンドが暗号化接続を妨げている場合の復旧手段
+        let pair_req = pair_flag.swap(PAIR_NONE, Ordering::SeqCst);
+        if pair_req != PAIR_NONE {
+            // 入れ替える前の 1 台の MAC を接続先にしないよう忘れる
+            if let Ok(mut mac) = OMRON_ZERO_MAC.lock() {
+                *mac = None;
+            }
+        }
+        if pair_req == PAIR_CLEAR {
             match device.delete_all_bonds() {
                 Ok(()) => {
                     log::info!("ble: 全ボンドを消去 (再ペアリング)");
@@ -385,9 +399,9 @@ async fn task(
                     }
                     alc_hub_common::evtlog::emit("EVT PAIR_CLEARED");
                     // ボンドが無くなった = 血圧計の記録も残さない (Refs #249)
-                    match settings.clear_bp_bond_addr() {
-                        Ok(()) => bp_bond_rec = None,
-                        Err(e) => log::warn!("ble: bp_bond 消去失敗: {e:?}"),
+                    match settings.set_bp_bonds(&[]) {
+                        Ok(()) => bp_bond_rec.clear(),
+                        Err(e) => log::warn!("ble: 血圧計の記録の消去失敗: {e:?}"),
                     }
                 }
                 Err(e) => {
@@ -395,6 +409,8 @@ async fn task(
                     alc_hub_common::evtlog::emit("EVT PAIR_ERR ボンド消去に失敗");
                 }
             }
+        }
+        if pair_req != PAIR_NONE {
             // 消去の成否に関わらず受付を開く (要求されたのはペアリングのやり直し)
             pair_until = now_ms() + PAIR_ARM_MS;
             alc_hub_common::evtlog::emit(&format!("EVT PAIR_ARMED {}", PAIR_ARM_MS / 1_000));
@@ -484,7 +500,7 @@ async fn task(
                 // bond 済みの Omron 機を見た = 血圧計がボンドされている観測点。
                 // 記録してよいかの判定は hub-core の述語 1 本が持つ (Refs #266)
                 if should_remember_bp_bond(BpBondSite::OmronBondSeen) {
-                    remember_bp_bond(&settings, &addr, &mut bp_bond_rec);
+                    remember_bp_bond(&settings, &addr, None, &mut bp_bond_rec);
                 }
             } else {
                 alc_hub_common::evtlog::emit("EVT OMRON_ENC nobond");
@@ -506,7 +522,18 @@ async fn task(
 
         set_ble_stage(&status, "connect");
         let mut client = device.new_client();
-        let result = handle_device(&mut client, addr, kind, omron, &status, &meas_tx).await;
+        // ペアリングした機器の機種 (機種ごとに 1 台だけ登録するため)
+        let mut model = None;
+        let result = handle_device(
+            &mut client,
+            addr,
+            kind,
+            omron,
+            &status,
+            &meas_tx,
+            &mut model,
+        )
+        .await;
         // 測定を受け取れたか / 受け取れずに終わったか (Refs #252)
         if let Some(name) = conn_evt {
             let outcome = match &result {
@@ -532,7 +559,7 @@ async fn task(
             omron,
             bp_subscribed: result.is_ok(),
         }) {
-            remember_bp_bond(&settings, &addr, &mut bp_bond_rec);
+            remember_bp_bond(&settings, &addr, None, &mut bp_bond_rec);
         }
         // ペアリングは 1 回やり切ったら受付を閉じる。失敗は開けたままにして、
         // 機器の `-P-` が続く間の再試行を受け付ける
@@ -545,7 +572,7 @@ async fn task(
                 // 「成功と表示したのに BP=0」が作れてしまう (測定 0 件で機器側から
                 // 切断された回に現場が止まった。Refs #266)
                 if should_remember_bp_bond(BpBondSite::OmronPaired) {
-                    remember_bp_bond(&settings, &addr, &mut bp_bond_rec);
+                    remember_bp_bond(&settings, &addr, model.as_deref(), &mut bp_bond_rec);
                 }
                 alc_hub_common::evtlog::emit("EVT PAIR_OK");
             } else {
@@ -688,6 +715,7 @@ async fn handle_device(
     omron: Option<OmronAdv>,
     status: &SharedStatus,
     meas_tx: &MeasTx,
+    model: &mut Option<String>,
 ) -> Result<bool> {
     let disconnected = Arc::new(Disconnected::default());
     {
@@ -767,6 +795,14 @@ async fn handle_device(
             }
             Err(e) => return Err(e).context("接続失敗 (リトライ上限)"),
         }
+    }
+
+    if omron == Some(OmronAdv::Pairing) {
+        *model = read_model(client, &disconnected).await;
+        alc_hub_common::evtlog::emit(&format!(
+            "EVT OMRON_PAIR model {}",
+            model.as_deref().unwrap_or("-")
+        ));
     }
 
     match omron {
@@ -1387,27 +1423,50 @@ fn omron_unbond(addr: &BLEAddress) {
     alc_hub_common::evtlog::emit(&format!("EVT OMRON_PAIR unbond {result}"));
 }
 
-/// 血圧計として記録した 1 台のボンドを外し、NVS の記録も消す。結果を
+/// 血圧計として登録した機器のボンドを全部外し、NVS の記録も消す。結果を
 /// `"ok"` (消した) / `"none"` (記録が無かった) / `"err"` (削除に失敗) で返す
 /// (Refs ippoan/alc-app#401)。記録が無ければ NimBLE のボンドには触らない。
 /// 記録は残すと、ボンドが残っている機器を見たときに書き戻されるので一緒に消す —
-/// ボンド一覧にその機器が居なかったときも消す。ボンドの削除に失敗したときだけは
+/// ボンド一覧にその機器が居なかったときも消す。ボンドの削除に失敗した機器だけは
 /// 記録を残す (消すと、やり直しのときに外す相手が分からなくなる)
-fn bp_unbond(settings: &Settings, recorded: &mut Option<[u8; 6]>) -> &'static str {
-    let Some(rec) = settings.bp_bond_addr() else {
+fn bp_unbond(settings: &Settings, recorded: &mut Vec<BpBond>) -> &'static str {
+    if recorded.is_empty() {
         return "none";
-    };
-    if delete_found_bond(find_bond(|a| a.as_le_bytes() == rec)) == "err" {
+    }
+    recorded.retain(|b| delete_found_bond(find_bond(|a| a.as_le_bytes() == b.addr)) == "err");
+    if let Err(e) = settings.set_bp_bonds(recorded) {
+        log::warn!("ble: 血圧計の記録の消去失敗: {e:?}");
         return "err";
     }
-    match settings.clear_bp_bond_addr() {
-        Ok(()) => {
-            *recorded = None;
-            "ok"
-        }
-        Err(e) => {
-            log::warn!("ble: bp_bond 消去失敗: {e:?}");
-            "err"
+    if recorded.is_empty() {
+        "ok"
+    } else {
+        "err"
+    }
+}
+
+/// 機器が名乗る名前 (GAP の Device Name) から機種を読む。読めなければ `None` で、
+/// そのときは登録を足すだけで、ほかの 1 台と入れ替えない
+async fn read_model(client: &mut BLEClient, disconnected: &Disconnected) -> Option<String> {
+    let name = disconnected
+        .until_timeout(
+            async {
+                client
+                    .get_service(BleUuid::from_uuid16(GAP_SERVICE))
+                    .await?
+                    .get_characteristic(BleUuid::from_uuid16(GAP_DEVICE_NAME))
+                    .await?
+                    .read_value()
+                    .await
+            },
+            MODEL_READ_TIMEOUT_MS,
+        )
+        .await;
+    match name {
+        Ok(Ok(raw)) => bp_bonds::model_of(&String::from_utf8_lossy(&raw)),
+        res => {
+            log::warn!("ble: 機種を読めなかった: {res:?}");
+            None
         }
     }
 }
@@ -1432,30 +1491,44 @@ fn delete_found_bond(found: Result<Option<BLEAddress>>) -> &'static str {
     }
 }
 
-/// 血圧計としてボンドした機器のアドレスを NVS へ記録する (同じ値なら書かない)。
+/// 血圧計としてボンドした機器を一覧に入れ、NVS へ記録する (変わらなければ書かない)。
+/// 同じ機種の前の 1 台は一覧から外し、そのボンドも消す (接続の外で呼ぶ)。
 /// **真偽はここに持たない** — 現在値は [`bp_bond_parts`] が毎回決める (Refs #249)。
 /// アドレスは端末の識別子になりうるのでログには出さない
-fn remember_bp_bond(settings: &Settings, addr: &BLEAddress, recorded: &mut Option<[u8; 6]>) {
-    let val = addr.as_le_bytes();
-    if *recorded == Some(val) {
+fn remember_bp_bond(
+    settings: &Settings,
+    addr: &BLEAddress,
+    model: Option<&str>,
+    recorded: &mut Vec<BpBond>,
+) {
+    let mut list = recorded.clone();
+    let removed = bp_bonds::register(&mut list, addr.as_le_bytes(), model);
+    if list == *recorded {
         return;
     }
-    match settings.set_bp_bond_addr(&val) {
+    match settings.set_bp_bonds(&list) {
         Ok(()) => {
-            *recorded = Some(val);
+            *recorded = list;
             alc_hub_common::evtlog::emit("EVT BP_BOND saved");
         }
-        Err(e) => log::warn!("ble: bp_bond 記録失敗: {e:?}"),
+        Err(e) => {
+            log::warn!("ble: 血圧計の記録に失敗: {e:?}");
+            return;
+        }
+    }
+    for old in removed {
+        let result = delete_found_bond(find_bond(|a| a.as_le_bytes() == old));
+        alc_hub_common::evtlog::emit(&format!("EVT BP_BOND replaced {result}"));
     }
 }
 
-/// 血圧計のボンド判定を内訳つきで返す — `(記録が在るか, 記録したアドレスが
+/// 血圧計のボンド判定を内訳つきで返す — `(記録が在るか, 記録した機器のどれかが
 /// ボンド一覧に居るか)`。2 つ目がそのまま「ボンドされているか」で、判定そのものは
 /// hub-core の純粋関数が持つ。記録が無ければ NimBLE には問い合わせない
 /// (スキャン 1 周ごとに呼ぶため) ので、そのときの 2 つ目は `false`
-fn bp_bond_parts(recorded: Option<[u8; 6]>) -> (bool, bool) {
-    let has_record = recorded.is_some();
-    let bonded = has_record && alc_hub_core::device::bp_bonded(recorded, &bonded_addrs());
+fn bp_bond_parts(recorded: &[BpBond]) -> (bool, bool) {
+    let has_record = !recorded.is_empty();
+    let bonded = has_record && bp_bonds::any_bonded(recorded, &bonded_addrs());
     (has_record, bonded)
 }
 

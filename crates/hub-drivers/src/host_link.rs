@@ -437,11 +437,11 @@ fn handle_line(
                 ),
             }
         }
-        // BLE 再ペアリング: ボンド消去を BLE スレッドへ依頼 (血圧計の暗号化復旧)。
-        // 実際の消去と EVT PAIR_CLEARED 出力は ble タスク側で行う
-        HostCommand::BlePair { epoch_s } => {
+        // 血圧計のペアリング: 受付を開くよう BLE スレッドへ依頼する。
+        // `clear` のボンド消去と EVT PAIR_CLEARED の出力も ble タスク側で行う
+        HostCommand::BlePair { clear, epoch_s } => {
             crate::console::set_clock_if_unsynced(epoch_s);
-            pair_flag.store(true, core::sync::atomic::Ordering::SeqCst);
+            alc_hub_common::control::request_pair(pair_flag, clear);
             println!("OK PAIR");
         }
         // 血圧計 1 台分のボンドを外す (Refs ippoan/alc-app#401)。WS 下り command

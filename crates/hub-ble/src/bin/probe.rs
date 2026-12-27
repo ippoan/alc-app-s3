@@ -46,7 +46,7 @@ fn main() -> anyhow::Result<()> {
                         while let Some(nl) = acc.find('\n') {
                             let line: String = acc.drain(..=nl).collect();
                             if line.trim().eq_ignore_ascii_case("PAIR") {
-                                pair_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                                alc_hub_common::control::request_pair(&pair_flag, true);
                                 println!("OK PAIR");
                             }
                         }
