@@ -138,13 +138,13 @@ const OMRON_SET_KEY_WAIT_MS: u64 = 3_000;
 /// Omron 機への secure_connection の上限。保存済みの鍵で暗号化を始めて機器が応じないと、
 /// ENC_CHANGE も切断も来ずに止まる (S3R で実測)
 const OMRON_SECURE_TIMEOUT_MS: u64 = 10_000;
-/// Omron 機への接続 (接続の確立〜MTU の交換。送信接続では暗号化の開始も含む) の上限。
+/// 接続 (接続の確立〜MTU の交換。Omron の送信接続では暗号化の開始も含む) の上限。
 /// 接続が切れて張り直されると (`EVT OMRON_ENC start … retry=<n>`)、esp32-nimble の connect は
 /// MTU の完了も切断も知らされずに戻らなくなることがある。接続が張られたままなので機器は
 /// 広告を止め (BLE マークが消え)、USB を抜き差しするまで体温も血圧も取れなかった (2026-10-30)。
 /// 正常な回は見つけてから 1 秒前後で暗号化まで済む (張り直し 1 回の回も 1 秒。2026-10-30 実測)。
 /// 止まった回は 10 秒待っても戻らなかったので、待つだけ損 — 3 秒で切ってつなぎ直す
-const OMRON_CONNECT_TIMEOUT_MS: u64 = 3_000;
+const CONNECT_GIVE_UP_MS: u64 = 3_000;
 /// 打ち切った接続が消えるのを待つ上限と、見る間隔
 const OMRON_TERMINATE_WAIT_MS: u32 = 2_000;
 const OMRON_TERMINATE_POLL_MS: u32 = 50;
@@ -727,22 +727,28 @@ async fn handle_device(
             addr,
             omron == Some(OmronAdv::Transfer),
         );
-        // Omron 機は上限を付けて待つ。時間切れは張りかけの接続を切ってから諦める
-        // (リトライしない — 機器はまだつながっていると思っているため)
-        let res = if omron.is_some() {
-            match disconnected
-                .until_timeout(connect, OMRON_CONNECT_TIMEOUT_MS)
-                .await
-            {
-                Err(e) if !disconnected.is_set() => {
-                    omron_abort_connect(&addr);
-                    alc_hub_common::evtlog::emit("EVT OMRON_CONN err stage=connect timeout");
-                    return Err(e.context("Omron 接続の打ち切り"));
+        // 上限を付けて待つ。時間切れは張りかけの接続を切ってから諦める
+        // (リトライしない — 機器はまだつながっていると思っているため)。ニプロ機でも、0x3e の
+        // 張り直しが続いたあと connect が戻らず、BLE ループごと止まった (2026-12-27 実機 NBP-1BLE)
+        let res = match disconnected
+            .until_timeout(connect, CONNECT_GIVE_UP_MS)
+            .await
+        {
+            Err(e) if !disconnected.is_set() => {
+                abort_connect(&addr);
+                let name = if omron.is_some() {
+                    Some("OMRON")
+                } else {
+                    conn_evt_name(kind, false)
+                };
+                if let Some(name) = name {
+                    alc_hub_common::evtlog::emit(&format!(
+                        "EVT {name}_CONN err stage=connect timeout"
+                    ));
                 }
-                res => res,
+                return Err(e.context("接続の打ち切り"));
             }
-        } else {
-            disconnected.until(connect).await
+            res => res,
         }
         .map(|(res, early)| {
             early_enc = early;
@@ -1803,10 +1809,10 @@ fn emit_conn_params(client: &BLEClient, at: &str) {
     }
 }
 
-/// 張りかけ・張ったままの Omron 機への接続を打ち切り、消えるまで待つ。
+/// 張りかけ・張ったままの接続を打ち切り、消えるまで待つ。
 /// 張り直された接続は esp32-nimble の client が知らない handle を持つことがあり、
 /// client を捨てたあとにその接続のイベントが client へ届かないよう、先にコールバックを外す
-fn omron_abort_connect(addr: &BLEAddress) {
+fn abort_connect(addr: &BLEAddress) {
     let peer: esp_idf_svc::sys::ble_addr_t = (*addr).into();
     // 接続の確立待ちなら取り消す (無ければエラーが返るだけ)
     unsafe {
@@ -1818,7 +1824,7 @@ fn omron_abort_connect(addr: &BLEAddress) {
         let found = unsafe { esp_idf_svc::sys::ble_gap_conn_find_by_addr(&peer, &mut desc) } == 0;
         if !found || waited >= OMRON_TERMINATE_WAIT_MS {
             if found {
-                log::warn!("ble: Omron 機の接続が打ち切っても消えない");
+                log::warn!("ble: 接続が打ち切っても消えない");
             }
             break;
         }
