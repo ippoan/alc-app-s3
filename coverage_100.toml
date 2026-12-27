@@ -95,6 +95,10 @@ path = "crates/hub-core/src/nfca_uid.rs"
 type = "unit"
 
 [[file]]
+path = "crates/hub-core/src/omron_mem.rs"
+type = "unit"
+
+[[file]]
 path = "crates/hub-core/src/ota_image.rs"
 type = "unit"
 

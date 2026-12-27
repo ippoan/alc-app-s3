@@ -601,6 +601,26 @@ pub fn handle_ota_serial(
     None
 }
 
+/// ホストが `PAIR <Unix 秒>` で渡した時刻で、まだ合っていない時計を合わせる。血圧計の日時の
+/// 設定 (hub-ble) が使う。SNTP などで合っている時計には触らない
+pub(crate) fn set_clock_if_unsynced(epoch_s: Option<u64>) {
+    let min = alc_hub_core::uplink::MIN_SYNCED_MS;
+    let Some(secs) = epoch_s.filter(|s| s.saturating_mul(1_000) >= min) else {
+        return;
+    };
+    if alc_hub_common::status::epoch_ms() >= min {
+        return;
+    }
+    let tv = sys::timeval {
+        tv_sec: secs as _,
+        tv_usec: 0,
+    };
+    // SAFETY: tv は呼び出しの間だけ読まれる。タイムゾーンは渡さない
+    if unsafe { sys::settimeofday(&tv, core::ptr::null()) } != 0 {
+        log::warn!("console: 時計を合わせられなかった");
+    }
+}
+
 /// `PAIR` — 血圧計の再ペアリング要求 (Pages の「血圧計を再ペアリング」)。
 ///
 /// ここではフラグを立てるだけで、ボンド消去とペアリング受付の開始は BLE ループ
@@ -609,7 +629,8 @@ pub fn handle_ota_serial(
 /// **受付を開けている間だけ**機器のペアリング待ちの広告に接続する
 pub fn handle_pair(command: HostCommand, pair_flag: &PairFlag) -> Option<HostCommand> {
     match command {
-        HostCommand::BlePair => {
+        HostCommand::BlePair { epoch_s } => {
+            set_clock_if_unsynced(epoch_s);
             pair_flag.store(true, core::sync::atomic::Ordering::SeqCst);
             println!("OK PAIR");
         }

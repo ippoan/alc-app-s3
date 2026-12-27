@@ -213,12 +213,13 @@ pub struct BpObservation {
 /// | ペアリング (プログラムモード) | `OMRON_PROGRAM_MODE_TRIES` (10) × `OMRON_PROGRAM_MODE_WAIT_MS` (1_000) | 10_000 |
 /// | ペアリング (鍵登録) | `OMRON_SET_KEY_WAIT_MS` | 3_000 |
 /// | ペアリング (後始末) | `OMRON_PAIR_LINGER_MS` | 3_000 |
-/// | 合計 | | 152_000 |
+/// | ペアリング (日時の設定) | `OMRON_CLOCK_BUDGET_MS` | 8_000 |
+/// | 合計 | | 160_000 |
 ///
 /// hub-ble 側の定数を伸ばしてこの半分を超えると、hub-ble がコンパイルエラーになる
 /// (`LOOP_MAX_MS` の `const` assert)。**短くしないこと** — 測定中の正常な機が
 /// `NotReady` になり、`AUTH SIGNBP` が答えず自動点呼が止まる。
-pub const BLE_BEAT_STALE_MS: u64 = 304_000;
+pub const BLE_BEAT_STALE_MS: u64 = 320_000;
 
 /// 血圧計のボンド状態として**報告してよい値** (Refs #269)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

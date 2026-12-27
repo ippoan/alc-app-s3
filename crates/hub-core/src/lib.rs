@@ -28,6 +28,7 @@ pub mod nfc_stall;
 pub mod nfc_sticky;
 pub mod nfc_tap;
 pub mod nfca_uid;
+pub mod omron_mem;
 pub mod ota_image;
 pub mod pairing;
 pub mod phone_hce;

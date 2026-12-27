@@ -302,7 +302,8 @@
             // その間に見つけたペアリング待ちの血圧計とだけ組む。
             // 受付 (EVT PAIR_ARMED) を出してから結果が出るまで待つ
             const row = await serialCommand(
-                'PAIR',
+                // 日時を失った血圧計に端末が日時を入れられるよう、この PC の時刻 (Unix 秒) を添える
+                `PAIR ${Math.floor(Date.now() / 1000)}`,
                 ['EVT PAIR_OK', 'EVT PAIR_ERR', 'EVT PAIR_TIMEOUT', 'ERR'],
                 135000,
                 (r) => {

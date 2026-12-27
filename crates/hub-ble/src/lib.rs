@@ -1,5 +1,5 @@
 //! 内蔵 BLE central: ニプロ体温計 NT-100B / 血圧計 NBP-1BLE、Omron 血圧計
-//! HEM-6231T / HCR-1901T2 の読み取り。
+//! HEM-6231T / HCR-1901T2 / チューブレス機 (機種コード 0000001F) の読み取り。
 //!
 //! `ippoan/ble-medical-gateway` からの移植:
 //! - スキャン → 接続 → notify/indicate 購読の骨組み:
@@ -68,7 +68,7 @@ use esp_idf_svc::timer::EspTaskTimerService;
 use alc_hub_common::control::{BpUnbondFlag, PairFlag};
 use alc_hub_common::measurement::Measurement;
 use alc_hub_common::settings::Settings;
-use alc_hub_common::status::{now_ms, SharedStatus};
+use alc_hub_common::status::{epoch_ms, now_ms, SharedStatus};
 use alc_hub_common::ui_api::UiCommand;
 use alc_hub_core::coex::RadioCoex;
 
@@ -111,6 +111,19 @@ static OMRON_ZERO_MAC: Mutex<Option<[u8; 6]>> = Mutex::new(None);
 const OMRON_RX0: BleUuid = uuid128!("49123040-aee8-11e1-a74d-0002a5d5c51b");
 /// unlock。書き込みへの応答が notify で返る
 const OMRON_UNLOCK: BleUuid = uuid128!("b305b680-aee7-11e1-a730-0002a5d5c51b");
+/// RX[1]。設定メモリーの応答の 17 バイト目から
+const OMRON_RX1: BleUuid = uuid128!("4d0bf320-aee8-11e1-a0d9-0002a5d5c51b");
+/// 設定メモリーの電文を書く先 (16 バイトずつ順に)
+const OMRON_TX: [BleUuid; 2] = [
+    uuid128!("db5b55e0-aee7-11e1-965e-0002a5d5c51b"),
+    uuid128!("e0b8a060-aee7-11e1-92f4-0002a5d5c51b"),
+];
+/// unlock の電文の先頭: 続く 16 byte の鍵で解錠する
+const OMRON_OP_UNLOCK: u8 = 0x01;
+const OMRON_ACK_UNLOCK: [u8; 2] = [0x81, 0x00];
+/// 日時の設定に使ってよい時間 (全体) と、電文 1 回ごとの応答待ち
+const OMRON_CLOCK_BUDGET_MS: u64 = 8_000;
+const OMRON_MEM_REPLY_MS: u64 = 1_500;
 /// unlock の電文の先頭: プログラムモードへ入る (続く 16 byte は 0)
 const OMRON_OP_PROGRAM_MODE: u8 = 0x02;
 /// unlock の電文の先頭: 続く 16 byte を鍵として登録する
@@ -201,6 +214,7 @@ const LOOP_MAX_MS: u64 = SCAN_DURATION_MS as u64
     + OMRON_SESSION_TIMEOUT_MS
     + OMRON_PROGRAM_MODE_TRIES as u64 * OMRON_PROGRAM_MODE_WAIT_MS
     + OMRON_SET_KEY_WAIT_MS
+    + OMRON_CLOCK_BUDGET_MS
     + OMRON_PAIR_LINGER_MS;
 // 拍のしきい値は 1 周の最長の 2 倍以上を保つ。上の定数を伸ばしたら
 // hub-core の `BLE_BEAT_STALE_MS` も伸ばす (測定中の正常な機を止まった扱いにしない)
@@ -642,6 +656,14 @@ fn match_target(
         ));
     }
 
+    // チューブレスの Omron 機 (機種コード 0000001F) は本体の広告にメーカーデータを載せず、
+    // 0x1810 と独自 service だけを載せる。0x1810 で当てるとニプロ機として上限の無い接続に入り、
+    // BLE ループごと止まる (2026-12-27 実機)。状態を持つ名前 (scan response) まで待つ
+    if data.is_advertising_service(&OMRON_SERVICE) {
+        let adv = omron_adv(&String::from_utf8_lossy(data.name()?))?;
+        return Some((dev.addr(), DeviceKind::BloodPressure, Some(adv)));
+    }
+
     if data.is_advertising_service(&BleUuid::from_uuid16(HEALTH_THERMOMETER_SERVICE)) {
         return Some((dev.addr(), DeviceKind::Thermometer, None));
     }
@@ -840,7 +862,22 @@ async fn handle_device(
             let now = now_ms();
             if let Some(pair) = parse_measurement(kind, raw, now) {
                 if let Ok(mut buf) = buffer.lock() {
-                    buf.push(pair);
+                    let (m, order) = pair;
+                    // 日時の無い測定は、先に届いた測定より新しいものとして扱う (機器は古い順に
+                    // 送る)。日時が消えた機器で、消える前の古い測定が「最新」に選ばれないように
+                    let undated = matches!(
+                        m,
+                        Measurement::BloodPressure {
+                            timestamp: None,
+                            ..
+                        }
+                    );
+                    let last = buf.iter().map(|(_, o)| *o).max();
+                    let order = match last {
+                        Some(last) if undated => order.max(last + 1),
+                        _ => order,
+                    };
+                    buf.push((m, order));
                 }
             }
             last_rx.store(now as u32, Ordering::SeqCst);
@@ -1132,6 +1169,16 @@ async fn omron_pair(client: &mut BLEClient, disconnected: &Disconnected) -> Resu
         });
     step("key", res)?;
 
+    // 日時が未設定の機器には日時を入れる。登録は済んでいるので、失敗してもペアリングは成功のまま
+    let clock = match omron_set_clock(client, disconnected, &ack, &key).await {
+        Ok(result) => result,
+        Err(e) => {
+            log::warn!("ble: Omron 日時の設定失敗: {e:?}");
+            "err"
+        }
+    };
+    alc_hub_common::evtlog::emit(&format!("EVT OMRON_PAIR clock {clock}"));
+
     // 6. 後始末は Linux (omblepy と同じ手順) に合わせる: unlock → RX[0] の順に CCCD を 0 に
     // (Write Request) してから 3 秒待つ。切断は呼び出し側。登録は済んでいるので、ここで
     // 失敗しても Err にはしない
@@ -1162,6 +1209,169 @@ async fn omron_pair(client: &mut BLEClient, disconnected: &Disconnected) -> Resu
         FreeRtos::delay_ms(100);
     }
     Ok(false)
+}
+
+/// 日時が未設定の機器に、この機の時計の日時を設定メモリーへ直接書く (電文は
+/// [`alc_hub_core::omron_mem`])。鍵を登録した直後の接続で呼ぶ。返す語:
+/// `ok` (書いた) / `kept` (もう日時がある) / `nohost` (この機の時計が合っていない) /
+/// `layout` (メモリーの形が違うので書かなかった)
+async fn omron_set_clock(
+    client: &mut BLEClient,
+    disconnected: &Disconnected,
+    ack: &AtomicU32,
+    key: &[u8; 16],
+) -> Result<&'static str> {
+    use alc_hub_core::omron_mem as mem;
+
+    let deadline = now_ms() + OMRON_CLOCK_BUDGET_MS;
+    let current = disconnected
+        .until_timeout(
+            async {
+                client
+                    .get_service(BleUuid::from_uuid16(CURRENT_TIME_SERVICE))
+                    .await?
+                    .get_characteristic(BleUuid::from_uuid16(CURRENT_TIME))
+                    .await?
+                    .read_value()
+                    .await
+            },
+            OMRON_MEM_REPLY_MS,
+        )
+        .await??;
+    if current.iter().take(2).any(|b| *b != 0) {
+        return Ok("kept");
+    }
+    if epoch_ms() < alc_hub_core::uplink::MIN_SYNCED_MS {
+        return Ok("nohost");
+    }
+
+    omron_unlock_write(client, disconnected, ack, OMRON_OP_UNLOCK, key).await?;
+    anyhow::ensure!(
+        wait_omron_ack(ack, disconnected, OMRON_MEM_REPLY_MS) == Some(OMRON_ACK_UNLOCK),
+        "解錠の応答なし"
+    );
+    let rx: OmronRx = Arc::default();
+    for (i, uuid) in [OMRON_RX0, OMRON_RX1].into_iter().enumerate() {
+        let rx = Arc::clone(&rx);
+        disconnected
+            .until(async {
+                let chr = client
+                    .get_service(OMRON_SERVICE)
+                    .await?
+                    .get_characteristic(uuid)
+                    .await?;
+                chr.on_notify(move |raw| {
+                    if let Ok(mut rx) = rx.lock() {
+                        rx[i] = raw.to_vec();
+                    }
+                });
+                chr.subscribe_notify(true).await
+            })
+            .await??;
+    }
+
+    omron_mem_cmd(
+        client,
+        disconnected,
+        &rx,
+        &mem::start_frame(),
+        mem::ACK_START,
+        deadline,
+    )
+    .await?;
+    let read = omron_mem_cmd(
+        client,
+        disconnected,
+        &rx,
+        &mem::read_time_frame(),
+        mem::ACK_READ,
+        deadline,
+    )
+    .await;
+    // 書けても書けなくても終了の電文は送る
+    let result = match read {
+        Ok(cur) => match mem::time_block(&cur, (epoch_ms() / 1_000) as i64) {
+            Some(block) => {
+                let f = mem::write_time_frame(&block);
+                omron_mem_cmd(client, disconnected, &rx, &f, mem::ACK_WRITE, deadline)
+                    .await
+                    .map(|_| "ok")
+            }
+            None => Ok("layout"),
+        },
+        Err(e) => Err(e),
+    };
+    omron_mem_cmd(
+        client,
+        disconnected,
+        &rx,
+        &mem::end_frame(),
+        mem::ACK_END,
+        deadline,
+    )
+    .await?;
+    let res = disconnected
+        .until(async {
+            client
+                .get_service(OMRON_SERVICE)
+                .await?
+                .get_characteristic(OMRON_RX1)
+                .await?
+                .unsubscribe(true)
+                .await
+        })
+        .await;
+    if !matches!(res, Ok(Ok(()))) {
+        log::warn!("ble: Omron RX1 の購読を止められなかった");
+    }
+    result
+}
+
+/// RX[0] / RX[1] に最後に届いた値
+type OmronRx = Arc<Mutex<[Vec<u8>; 2]>>;
+
+/// 設定メモリーの電文を 1 つ送り、応答のデータを返す。応答が無ければ `deadline` まで送り直す
+/// (実機は開始の電文の 1 回目に応じないことがあった)
+async fn omron_mem_cmd(
+    client: &mut BLEClient,
+    disconnected: &Disconnected,
+    rx: &OmronRx,
+    frame: &[u8],
+    want: [u8; 2],
+    deadline: u64,
+) -> Result<Vec<u8>> {
+    while now_ms() < deadline {
+        if let Ok(mut rx) = rx.lock() {
+            *rx = Default::default();
+        }
+        for (chunk, uuid) in frame.chunks(16).zip(OMRON_TX) {
+            disconnected
+                .until(async {
+                    client
+                        .get_service(OMRON_SERVICE)
+                        .await?
+                        .get_characteristic(uuid)
+                        .await?
+                        .write_value(chunk, false)
+                        .await
+                })
+                .await??;
+        }
+        let until = deadline.min(now_ms() + OMRON_MEM_REPLY_MS);
+        while now_ms() < until {
+            anyhow::ensure!(!disconnected.is_set(), "切断された");
+            let reply = rx
+                .lock()
+                .ok()
+                .and_then(|rx| alc_hub_core::omron_mem::parse_reply(&rx[0], &rx[1]));
+            if let Some(r) = reply {
+                anyhow::ensure!(r.kind == want, "応答の種別が違う: {:02x?}", r.kind);
+                return Ok(r.data);
+            }
+            FreeRtos::delay_ms(20);
+        }
+    }
+    anyhow::bail!("設定メモリーの応答なし")
 }
 
 /// その機器の bond だけを消し、`EVT OMRON_PAIR unbond ok|err|none` を出す
