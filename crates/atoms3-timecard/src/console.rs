@@ -19,7 +19,7 @@
 //! | `OTA SERIAL <size> <flavor>` / `OTA CONFIRM` | シリアル OTA (共通実装 `console::handle_ota_serial`、Refs #279)。LAN の無い `station` 向け。確定待ちの見張りは main.rs |
 //! | `AUTH SET/UNPAIR/STATUS/TOKEN/URL` | device credential 管理 (共通実装) |
 //! | `WS URL <url>` / `WS STATUS` | cf-alc-recorder 常時接続の URL 上書き / 状態 (共通実装) |
-//! | `PAIR` | 血圧計の再ペアリング (ボンド消去 + 120 秒のペアリング受付、共通実装)。Pages の「血圧計を再ペアリング」から届く |
+//! | `PAIR` | 血圧計のペアリング (120 秒の受付、登録は機種ごとに 1 台、共通実装)。Pages の「血圧計を再ペアリング」から届く |
 //! | `OMRON BP ON\|OFF` / `OMRON STATUS` | 血圧計 (HEM-6231T) を拾うか (共通実装、既定 OFF)。**ON にしたら再起動が要る** — main.rs 冒頭の「血圧計」節 |
 //! | `THERMO ON\|OFF` / `THERMO STATUS` | 体温計につなぐか (共通実装、保存しない・電源投入時は ON)。`OK THERMO=<0\|1>` / `THERMO=<0\|1>`。運行管理者の画面の間はホストが OFF にする |
 //! | `VEIN CAPTURE` | 指静脈を読む (`vein` feature)。`VEIN CHARA <hex>` / `ERR VEIN <reason>`。feature 無しは共通実装が `ERR VEIN: unsupported` |

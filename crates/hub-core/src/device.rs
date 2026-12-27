@@ -161,20 +161,6 @@ pub fn match_device_name(name: &str) -> Option<DeviceKind> {
     None
 }
 
-/// 血圧計がボンドされているか (Refs #249)。
-///
-/// `recorded` は**ペアリング成功時に NVS へ書いた血圧計のアドレス** (無ければ
-/// `None`)、`bonded` は NimBLE が今持っているボンド一覧のアドレス。
-/// **真偽そのものは永続化しない** — 記録したアドレスがボンド一覧にまだ居るか
-/// で毎回決めるので、`PAIR` でのボンド消去や機器側の解除と自動で整合する。
-///
-/// アドレスは NimBLE の native 表現 (little endian の 6 B) で比べる。
-/// `BLEAddress` の `==` も 6 B だけを見るので、型 (public/random) は無視してよい。
-#[must_use]
-pub fn bp_bonded(recorded: Option<[u8; 6]>, bonded: &[[u8; 6]]) -> bool {
-    recorded.is_some_and(|addr| bonded.contains(&addr))
-}
-
 /// `HubStatus` から読んだ血圧計の観測 (Refs #269)。
 ///
 /// **bool を引数に並べない** — 引数が増えると呼び出し側が順序を取り違えても
@@ -214,12 +200,13 @@ pub struct BpObservation {
 /// | ペアリング (鍵登録) | `OMRON_SET_KEY_WAIT_MS` | 3_000 |
 /// | ペアリング (後始末) | `OMRON_PAIR_LINGER_MS` | 3_000 |
 /// | ペアリング (日時の設定) | `OMRON_CLOCK_BUDGET_MS` | 8_000 |
-/// | 合計 | | 160_000 |
+/// | ペアリング (機種を読む) | `MODEL_READ_TIMEOUT_MS` | 2_000 |
+/// | 合計 | | 162_000 |
 ///
 /// hub-ble 側の定数を伸ばしてこの半分を超えると、hub-ble がコンパイルエラーになる
 /// (`LOOP_MAX_MS` の `const` assert)。**短くしないこと** — 測定中の正常な機が
 /// `NotReady` になり、`AUTH SIGNBP` が答えず自動点呼が止まる。
-pub const BLE_BEAT_STALE_MS: u64 = 320_000;
+pub const BLE_BEAT_STALE_MS: u64 = 324_000;
 
 /// 血圧計のボンド状態として**報告してよい値** (Refs #269)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,7 +216,7 @@ pub enum BpReport {
     NotReady,
     /// スキャンが回って確定した観測
     Ready {
-        /// 血圧計がボンドされているか ([`bp_bonded`] の結果)
+        /// 血圧計がボンドされているか ([`crate::bp_bonds::any_bonded`] の結果)
         bonded: bool,
     },
 }
@@ -322,7 +309,7 @@ pub enum BpBondSite {
 
 /// この観測点で「血圧計としてボンドした」と記録してよいか (Refs #249 / #252 / #266)。
 ///
-/// 記録は [`bp_bonded`] の片側 — つまり `AUTH SIGNBP` が署名する `bp=1` の根拠になる。
+/// 記録は [`crate::bp_bonds::any_bonded`] の片側 — つまり `AUTH SIGNBP` が署名する `bp=1` の根拠になる。
 /// 判定は**この関数だけ**が持つ。以前は hub-ble 側の 3 か所に別々の条件で散っており、
 /// うち 2 つはこの述語を迂回していた。その結果「`EVT PAIR_OK` を出したのに `BP=0`」
 /// という状態が作れてしまい、現場が止まった (#266)。
@@ -412,22 +399,6 @@ mod tests {
         assert_eq!(conn_evt_name(DeviceKind::BloodPressure, true), None);
     }
     use super::*;
-
-    const BP: [u8; 6] = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06];
-    const OTHER: [u8; 6] = [0x11, 0x12, 0x13, 0x14, 0x15, 0x16];
-
-    #[test]
-    fn bp_bonded_needs_both_record_and_live_bond() {
-        // 記録が在り、ボンド一覧にも居る = ボンドされている
-        assert!(bp_bonded(Some(BP), &[OTHER, BP]));
-        // 記録が無い (一度もペアリングしていない)
-        assert!(!bp_bonded(None, &[BP]));
-        // 記録は在るがボンドは消えている (PAIR での全消去・機器側の解除)
-        assert!(!bp_bonded(Some(BP), &[OTHER]));
-        assert!(!bp_bonded(Some(BP), &[]));
-        // 体温計だけがボンドされていても血圧計にはならない
-        assert!(!bp_bonded(None, &[OTHER]));
-    }
 
     /// `ConnectionFinished` を組み立てる (真理値表の 4 行目以降)。
     ///

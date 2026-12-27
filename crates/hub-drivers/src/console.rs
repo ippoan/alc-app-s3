@@ -623,15 +623,15 @@ pub(crate) fn set_clock_if_unsynced(epoch_s: Option<u64>) {
 
 /// `PAIR` — 血圧計の再ペアリング要求 (Pages の「血圧計を再ペアリング」)。
 ///
-/// ここではフラグを立てるだけで、ボンド消去とペアリング受付の開始は BLE ループ
-/// (hub-ble) が行う (`EVT PAIR_CLEARED` / `EVT PAIR_ARMED <秒>` →
+/// ここではフラグを立てるだけで、ペアリング受付の開始は BLE ループ
+/// (hub-ble) が行う (`PAIR CLEAR` のときだけ `EVT PAIR_CLEARED` / `EVT PAIR_ARMED <秒>` →
 /// `EVT PAIR_OK` | `EVT PAIR_ERR` | `EVT PAIR_TIMEOUT`)。
 /// **受付を開けている間だけ**機器のペアリング待ちの広告に接続する
 pub fn handle_pair(command: HostCommand, pair_flag: &PairFlag) -> Option<HostCommand> {
     match command {
-        HostCommand::BlePair { epoch_s } => {
+        HostCommand::BlePair { clear, epoch_s } => {
             set_clock_if_unsynced(epoch_s);
-            pair_flag.store(true, core::sync::atomic::Ordering::SeqCst);
+            alc_hub_common::control::request_pair(pair_flag, clear);
             println!("OK PAIR");
         }
         other => return Some(other),
