@@ -31,6 +31,9 @@
 //! | `HB OFF` | 監視停止 (`vein` feature)。`OK HB OFF` |
 //! | `HCE VALUE <16 桁> <1〜300>` | 携帯 (HCE) への問いに使う値と残り秒 (`vein-gps` feature、ippoan/alc-app#1250)。`OK HCE VALUE` / `ERR HCE VALUE`。答えは `EVT PHONE …` |
 //!
+//! `DEVICE`・`STATUS` 以外のコマンドを起動後に初めて受けたとき、その応答の前に
+//! `EVT BOOT_REPORT seq=<n> reset=<name> cause=<cause>` を 1 回だけ出す (docs/console-protocol.md §3)。
+//!
 //! `vein` feature の `STATUS` は行末に ` ALARM=<state>/<cause>/…` を足す (CoreS3 の host_link と同じ欄)。
 
 use alc_hub_common::{
@@ -42,6 +45,7 @@ use alc_hub_common::{
 #[cfg(feature = "vein")]
 use alc_hub_core::alarm::SharedMonitor;
 use alc_hub_core::protocol::{parse_line, HostCommand, HostKind};
+use alc_hub_core::self_reboot;
 use alc_hub_core::uplink::MIN_SYNCED_MS;
 #[cfg(feature = "vein")]
 use alc_hub_drivers::alarm;
@@ -66,9 +70,12 @@ pub fn start(
     status: SharedStatus,
     settings: Settings,
     pair_flag: PairFlag,
+    boot_report: String,
     #[cfg(feature = "vein")] vein: vein::Link,
     #[cfg(feature = "vein")] monitor: SharedMonitor,
 ) -> Result<()> {
+    // 起動の報告 (`EVT BOOT_REPORT`)。起動ごとに 1 回、PC が機種の判定を終えてから出す
+    let mut boot_report = Some(boot_report);
     // シリアル OTA を受けるので、USB の受信リングは広い方 (チャンクを丸ごと受ける。
     // Refs ippoan/alc-app#425)
     let rx = console::USB_RX_BUFFER_SERIAL_OTA_BYTES;
@@ -76,6 +83,11 @@ pub fn start(
     // `AUTH SIGN` (ed25519) で console のスタックがあふれて再起動していた (2026-11-01 実機。
     // 起動直後は通り、BLE が動き出した後の署名で `stack overflow in task console` → 再起動)
     console::spawn_reader_rx(c"console", 16 * 1024, rx, move |line| {
+        if boot_report.is_some() && self_reboot::triggers_report(line) {
+            if let Some(report) = boot_report.take() {
+                alc_hub_common::evtlog::emit(&report);
+            }
+        }
         handle_line(
             line,
             &status,

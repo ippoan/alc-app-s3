@@ -53,6 +53,8 @@ pub mod punchq;
 pub mod pwalog;
 pub mod recorder;
 pub mod rs232;
+// 自分の判断での再起動と理由の引き継ぎ (`.noinit`)。判定は alc_hub_core::self_reboot
+pub mod self_reboot;
 pub mod task;
 // 音 (I2S + codec)。**NFC とは独立**の feature — 音だけ欲しい機 (点呼端末の
 // 警告デバイス) がビルドできるようにするため分けてある (plan/standing-devices.md §2.3)。

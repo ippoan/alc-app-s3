@@ -38,6 +38,7 @@
 //! 触らないため。
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -81,9 +82,32 @@ pub struct Link {
     speaker: Arc<OnceLock<Sender<Sound>>>,
     /// 照合の状態と `VEIN CANCEL` の印 (読み取りスレッドの [`UartPort`] と共有)
     gate: Arc<IdentifyGate>,
+    /// 依頼 (撮影・登録・照合・同期の書き込み等) を処理している間 `true`
+    busy: Arc<AtomicBool>,
+}
+
+/// 生きている間 [`Link::is_busy`] を `true` にする (どの抜け方でも戻す)
+struct Busy<'a>(&'a AtomicBool);
+
+impl<'a> Busy<'a> {
+    fn new(flag: &'a AtomicBool) -> Self {
+        flag.store(true, Ordering::SeqCst);
+        Self(flag)
+    }
+}
+
+impl Drop for Busy<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl Link {
+    /// 依頼を処理している最中か (待機中の指の見張りは含まない)。自分での再起動を避けるのに使う
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::SeqCst)
+    }
+
     /// `VEIN CANCEL`。照合中なら印を立てるだけで何も出さない (照合が `ERR VEIN CANCELED` /
     /// `EVT VEIN AUTO ERR CANCELED` で返す)。照合が無ければ `VEIN CANCELED IDLE` を返し、印は立てない
     pub fn cancel(&self) {
@@ -200,6 +224,8 @@ pub fn start(
     let beeper = Arc::clone(&speaker);
     let gate = Arc::new(IdentifyGate::default());
     let port_gate = Arc::clone(&gate);
+    let busy = Arc::new(AtomicBool::new(false));
+    let busy_flag = Arc::clone(&busy);
 
     // NVS も flash も触らないので PSRAM スタックでよい。登録データ (最大 8KB) と
     // 復号した記録・16 進の行はヒープに置く。スタックは 32KB: 取り出し
@@ -284,6 +310,7 @@ pub fn start(
                     }
                     Err(RecvTimeoutError::Disconnected) => break,
                 };
+                let _busy = Busy::new(&busy_flag);
                 if !from_auto {
                     // `VEIN AUTO` は状態を替えるだけ (UART に触れない)。ほかの `VEIN …` 命令は画面が自分で
                     // 操作を始めたので OFF に戻す
@@ -447,6 +474,7 @@ pub fn start(
         capture_tx,
         speaker,
         gate,
+        busy,
     })
 }
 

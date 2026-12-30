@@ -49,6 +49,10 @@ CONFIG_I2C_SKIP_LEGACY_CONFLICT_CHECK=y
 # 生かす** (ウェッジ検出は残す)
 CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n
 CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU1=n
+# 端末ごと固まったら自分で再起動する (Refs ippoan/alc-app#1324)。見張るのは `vein` の
+# 鳴動ループ (alarm_loop.rs) だけ — 登録するタスクの無い構成では何も起きない
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=60
 
 # ---- PSRAM (#151) ----
 #

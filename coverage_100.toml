@@ -131,6 +131,10 @@ path = "crates/hub-core/src/rtc.rs"
 type = "unit"
 
 [[file]]
+path = "crates/hub-core/src/self_reboot.rs"
+type = "unit"
+
+[[file]]
 path = "crates/hub-core/src/session.rs"
 type = "unit"
 
