@@ -38,6 +38,9 @@ use alc_hub_core::desfire;
 use alc_hub_core::nfc_stall;
 use alc_hub_core::nfc_sticky::{self, Sticky};
 use alc_hub_core::nfc_tap::{TapGate, TapOutcome, DEFAULT_COMMIT_WINDOW_MS};
+use alc_hub_core::self_reboot::{Cause, NfcStallGate, NfcStep};
+
+use crate::self_reboot;
 
 extern "C" {
     fn nfc_shim_init(i2c_port: i32, sda_gpio: i32, scl_gpio: i32) -> i32;
@@ -332,8 +335,11 @@ fn now_s() -> u32 {
 
 /// 読み取りループが止まったら再起動する見張りを立てる (Refs #352)。
 ///
-/// 判定は [`nfc_stall::stalled_for`]。止まったら `EVT NFC_STALL` をリングに残して `esp_restart`
+/// 判定は [`nfc_stall::stalled_for`]。止まったら `EVT NFC_STALL` をリングに残して再起動
 /// する (リングはソフトリセットを越えて残るので、後から `LOG DUMP` / get_device_log で読める)。
+/// 部品が壊れて毎回止まる機体が再起動し続けないよう、続けて
+/// [`alc_hub_core::self_reboot::MAX_NFC_STALL_REBOOTS`] 回まで。超えたら `EVT NFC_STALL_LIMIT` を
+/// 1 行出して動き続ける (`EVT NFC_ALIVE` が来ないので、画面は「NFC 応答なし」を出す)。
 /// 読み取りが同期の FFI の中で止まるとそのスレッドからは戻れないので、外のスレッドで見る。
 ///
 /// OTA の書き込み中 (`OtaWdtPause` の間) は CPU を専有して NFC が回らないので見ない —
@@ -344,22 +350,38 @@ pub fn start_stall_watch() -> Result<()> {
     std::thread::Builder::new()
         .name("nfc_watch".into())
         .stack_size(4 * 1024)
-        .spawn(|| loop {
-            FreeRtos::delay_ms(1000);
-            let last = LAST_LOOP_S.load(Ordering::Relaxed);
-            if alc_hub_common::wdt::ui_paused() {
-                if last != 0 {
-                    LAST_LOOP_S.store(now_s(), Ordering::Relaxed);
+        .spawn(|| {
+            let mut gate = NfcStallGate::default();
+            loop {
+                FreeRtos::delay_ms(1000);
+                let last = LAST_LOOP_S.load(Ordering::Relaxed);
+                if last == 0 {
+                    continue;
                 }
-                continue;
-            }
-            let ms = |s: u32| u64::from(s) * 1000;
-            if let Some(gap) = nfc_stall::stalled_for(ms(now_s()), ms(last)) {
-                log::error!("nfc: 読み取りループが {gap} ms 進んでいない — 再起動する");
-                alc_hub_common::evtlog::emit(&format!("EVT NFC_STALL ms={gap}"));
-                // 行がシリアルとリングに出切るのを待つ
-                FreeRtos::delay_ms(300);
-                unsafe { esp_idf_svc::sys::esp_restart() };
+                if alc_hub_common::wdt::ui_paused() {
+                    LAST_LOOP_S.store(now_s(), Ordering::Relaxed);
+                    continue;
+                }
+                let ms = |s: u32| u64::from(s) * 1000;
+                let now = ms(now_s());
+                let gap = nfc_stall::stalled_for(now, ms(last));
+                let stalls = self_reboot::nfc_stalls();
+                let gap_ms = gap.unwrap_or(0);
+                match gate.step(now, gap.is_some(), stalls) {
+                    NfcStep::Nothing => {}
+                    NfcStep::ClearCount => self_reboot::clear_nfc_stalls(),
+                    NfcStep::Reboot => {
+                        log::error!("nfc: 読み取りループが {gap_ms} ms 進んでいない — 再起動する");
+                        alc_hub_common::evtlog::emit(&format!("EVT NFC_STALL ms={gap_ms}"));
+                        self_reboot::reboot(Cause::NfcStall);
+                    }
+                    NfcStep::GiveUp => {
+                        log::error!("nfc: 読み取りループが止まったまま — 再起動は {stalls} 回で打ち切る");
+                        alc_hub_common::evtlog::emit(&format!(
+                            "EVT NFC_STALL_LIMIT count={stalls} ms={gap_ms}"
+                        ));
+                    }
+                }
             }
         })?;
     Ok(())

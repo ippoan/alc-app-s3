@@ -134,6 +134,29 @@ CoreS3 の `STATUS LAN=…` も同様 (行頭は互換のため変えない)。
 `EVT ALARM` で始まる名前にしないのは、その行で機種を見分けるため)。
 heartbeat を受けない機体 (キオスクの Vein Station) は武装しないので鳴らない
 
+### 起動の報告 `EVT BOOT_REPORT` (`timecard` だけ、Refs ippoan/alc-app#1324)
+
+`EVT BOOT_REPORT seq=<n> reset=<name> cause=<cause>`
+
+| 欄 | 中身 |
+|---|---|
+| `seq` | 起動の通し番号 (10 進、起動ごとに 1 増え、電源を切っても残る)。保存に失敗した起動は `0` — 重複の判定に使わないこと |
+| `reset` | 起動の理由 (`poweron` / `sw` / `panic` / `int_wdt` / `task_wdt` / `wdt` / `brownout` / `usb` …) |
+| `cause` | 端末が自分の判断で再起動したときの理由。`usb_silence` = `HB …` が途切れて 5 分たった、`nfc_stall` = カードの読み取りが止まった。それ以外は `-` |
+
+起動ごとに、`DEVICE`・`STATUS` 以外のコマンドを**最初に受けたとき**、その応答の前に 1 回だけ出す
+(ポートを開いた直後の機種の判定の間に出すと、画面の記録に載らないため)。ほかのログの途中に
+連結されることがあるので、行頭とは限らないものとして探すこと。
+
+自分で再起動するのは次の 3 つ:
+
+- **処理が止まった** (`vein` build): 鳴動ループが 60 秒回らなければ task WDT が再起動する (`reset=task_wdt cause=-`)
+- **合図が途切れた** (`vein` build): この起動で受けた最後の `HB …` から 5 分。`EVT USB_SILENCE_REBOOT` を出して
+  再起動する。一度も受けていない・`HB OFF` で解いた機体ではしない。`grace=<秒>` の猶予の間は数えず、
+  OTA と指静脈の処理の間はせずに、終わってから 5 分を数え直す。再起動の後は未武装 (次の `HB …` まで鳴らない)
+- **カードの読み取りが止まった**: `EVT NFC_STALL ms=<n>` を出して再起動する。**続けて 3 回まで**で、超えたら
+  `EVT NFC_STALL_LIMIT count=<n> ms=<n>` を 1 行出して動き続ける。10 分続けて動くか、電源を入れ直すと 0 に戻る
+
 ## 4. 共通コマンド (どの機種が何に答えるか)
 
 行の連結順は `spawn_reader` → `handle_common` → (`timecard` と `cores3` だけ

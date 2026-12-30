@@ -80,14 +80,19 @@ pub fn restore_armed_flag() -> bool {
     }
 }
 
-/// 監視停止 (`HB OFF`)。判定器を未武装に戻し、`.noinit` の武装フラグも消す —
-/// 残すと次の USB/JTAG reset で武装済みに復元されて鳴り直す
-pub fn disarm(monitor: &SharedMonitor) {
+/// `.noinit` の武装フラグを消す。次の USB/JTAG reset で武装済みに戻らなくなる
+pub fn clear_armed_flag() {
     unsafe {
         let f = armed_ptr();
         (*f).armed = 0;
         (*f).magic = 0;
     }
+}
+
+/// 監視停止 (`HB OFF`)。判定器を未武装に戻し、`.noinit` の武装フラグも消す —
+/// 残すと次の USB/JTAG reset で武装済みに復元されて鳴り直す
+pub fn disarm(monitor: &SharedMonitor) {
+    clear_armed_flag();
     with_monitor(monitor, |m, _| m.disarm());
 }
 

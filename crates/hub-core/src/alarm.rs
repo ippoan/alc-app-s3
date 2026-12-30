@@ -512,6 +512,14 @@ impl AlarmMonitor {
             .map_or(0, |deadline| deadline.saturating_sub(now_ms))
     }
 
+    /// 合図の途切れを数え始める時刻 (自分での再起動の判定に使う、[`crate::self_reboot::SilenceWatch`])。
+    /// 最後の heartbeat、`grace=<秒>` 付きならその猶予の終わり。
+    /// この起動でまだ受けていない / `HB OFF` で解いたなら `None`
+    pub fn silence_from(&self) -> Option<u64> {
+        self.last_hb_at
+            .map(|t| self.silence_deadline_override.unwrap_or(t))
+    }
+
     /// 最後の heartbeat からの経過 ms。一度も受けていなければ `-`
     fn hb_age_label(&self, now_ms: u64) -> String {
         match self.last_hb_at {
@@ -613,6 +621,21 @@ mod tests {
             m.status_line(BOOT_GRACE_MS),
             "STATUS alarm state=alarming cause=silence hb_age_ms=-"
         );
+    }
+
+    #[test]
+    fn silence_from_follows_heartbeat_grace_and_disarm() {
+        // 起動猶予つき (USB/JTAG reset で武装を戻した形) でも、受けるまでは数えない
+        let mut m = AlarmMonitor::with_boot_grace(Some(SILENCE_MS));
+        assert_eq!(m.silence_from(), None);
+        m.on_heartbeat(1_000, true, None, false);
+        assert_eq!(m.silence_from(), Some(1_000));
+        m.on_heartbeat_with_grace(2_000, true, None, false, Some(45));
+        assert_eq!(m.silence_from(), Some(47_000));
+        m.on_heartbeat(3_000, true, None, false);
+        assert_eq!(m.silence_from(), Some(3_000));
+        m.disarm();
+        assert_eq!(m.silence_from(), None);
     }
 
     #[test]

@@ -113,6 +113,8 @@
 //!   heartbeat を一度も受けていない機体はフラグが立たないので、キオスクでは戻らない
 //! - `EVT ALARM` の行は出さない (CoreS3 と同じ `emit_lines = false`)。鳴動の状態は `STATUS`
 //!   の行末の `ALARM=…` で渡す。Vein のポートは指静脈とキオスクの鍵の署名でも使うので、行を増やさない
+//! - 合図が 5 分途切れたら自分で再起動する。鳴動ループが 60 秒止まっても再起動する
+//!   (task WDT)。どちらも [`alarm_loop::start`] の doc (Refs ippoan/alc-app#1324)
 //! - 本体ボタン G41 で黙らせる / 鳴動へ戻す (VoiceS3R と同じトグル)
 //!
 //! # 起動順 (変えてはいけない)
@@ -143,7 +145,7 @@ use alc_hub_drivers::speaker::Sound;
 use alc_hub_drivers::timecard::Punch;
 #[cfg(feature = "vein")]
 use alc_hub_drivers::vein;
-use alc_hub_drivers::{crashlog, es8311, heap, ota, recorder, speaker};
+use alc_hub_drivers::{crashlog, es8311, heap, ota, recorder, self_reboot, speaker};
 #[cfg(not(feature = "station"))]
 use alc_hub_drivers::{eth_w5500, ntp, ws_uplink};
 use anyhow::Result;
@@ -175,7 +177,6 @@ fn main() -> Result<()> {
     config::set_firmware_version(env!("CARGO_PKG_VERSION"));
     // 前回リセットの解析 + ログ捕捉 hook (CoreS3 と同じ crashlog 基盤 #43)。
     // heap.rs の note() がリングに書くため、heap::start より前に必ず呼ぶこと
-    #[cfg_attr(not(feature = "vein"), allow(unused_variables))]
     let (reset_code, crash) = crashlog::init();
     log::info!(
         "alc-hub-atoms3-timecard v{} 起動",
@@ -192,6 +193,8 @@ fn main() -> Result<()> {
     // 前の起動で OTA 直後の image を戻していたら、その証跡を出す (Refs #217)。
     // station は ws_uplink を起こさないので、ここで出す (ws_uplink::start の分は空振り)
     ota::report_previous_rollback(&settings);
+    // 起動の通し番号。**起動ごとに 1 回だけ呼ぶ** (ws_uplink と起動の報告で同じ値を使う)
+    let boot_id = settings.next_boot_id();
 
     // Omron 血圧計を拾うか (`OMRON BP ON|OFF`、NVS `omron_bp`、**既定 OFF**)。
     // hub-ble はスキャンのたびにこの写しを読む (console::handle_omron が更新する)
@@ -239,6 +242,7 @@ fn main() -> Result<()> {
         Arc::clone(&status),
         settings.clone(),
         Arc::clone(&pair_flag),
+        alc_hub_core::self_reboot::report_line(boot_id, reset_code, self_reboot::boot_cause()),
         #[cfg(feature = "vein")]
         vein.clone(),
         #[cfg(feature = "vein")]
@@ -269,7 +273,7 @@ fn main() -> Result<()> {
         ui_tx,
         Arc::clone(&status),
         settings.clone(),
-        settings.next_boot_id(),
+        boot_id,
         Arc::clone(&bp_unbond_flag),
     )?;
 
@@ -343,6 +347,11 @@ fn main() -> Result<()> {
     // (ippoan/alc-app#436。VoiceS3R に LED があるかは未確定で、無ければコマンドが NACK を答える)
     es8311::install_led_bus(audio_i2c);
 
+    // 起動の合図「ピピッ」。起動の理由も PC とつながっているかも見ない (Refs ippoan/alc-app#1324)
+    if let Some(tx) = &speaker_tx {
+        let _ = tx.send(Sound::SilenceTick);
+    }
+
     // `VEIN SAY` の音はこの再生スレッドで鳴らす (初期化に失敗したら入れない
     // = `ERR VEIN NO_SPEAKER`)
     #[cfg(feature = "vein")]
@@ -352,7 +361,7 @@ fn main() -> Result<()> {
     // 警告の鳴動ループ (`vein`)。音は打刻音・案内音声と同じ再生キューへ積む。
     // 音の初期化に失敗した機体でも回す (判定と `STATUS` の `ALARM=` は動く)
     #[cfg(feature = "vein")]
-    alarm_loop::start(alarm_monitor, speaker_tx.clone(), p.pins.gpio41)?;
+    alarm_loop::start(alarm_monitor, vein.clone(), speaker_tx.clone(), p.pins.gpio41)?;
 
     // 血圧の上り経路も打刻と同じ送信キューへ積む。**下の nfc::start が
     // ws_meas_tx 本体を move する**ので、ここで clone を取っておく

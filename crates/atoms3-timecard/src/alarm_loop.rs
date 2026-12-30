@@ -7,9 +7,10 @@
 
 use std::sync::{mpsc::Sender, Arc, Mutex};
 
-use alc_hub_common::status::now_ms;
+use alc_hub_common::{status::now_ms, wdt};
 use alc_hub_core::alarm::{self as alarm_core, AlarmMonitor, SharedMonitor, SILENCE_MS};
-use alc_hub_drivers::{alarm, speaker::Sound};
+use alc_hub_core::self_reboot::{Cause, SilenceWatch};
+use alc_hub_drivers::{alarm, self_reboot, speaker::Sound, vein};
 use anyhow::Result;
 use esp_idf_svc::hal::{
     delay::FreeRtos,
@@ -23,7 +24,11 @@ const TICK_MS: u32 = 50;
 const BUTTON_DEBOUNCE_SAMPLES: u8 = 3;
 
 /// 判定器を作る。**武装方式** (`with_boot_grace(None)`) — 初回 heartbeat まで鳴らない。
-/// USB/JTAG 起因の reset で前回が武装済みなら武装済みで戻す (CoreS3 と同じ分岐、#194)
+/// USB/JTAG 起因の reset で前回が武装済みなら武装済みで戻す (CoreS3 と同じ分岐、#194)。
+///
+/// **それ以外の理由の起動では、武装の印も消す** (Refs ippoan/alc-app#1324) — 残すと、自分での
+/// 再起動 (sw / task_wdt) の後に次の USB/JTAG reset が来たとき武装済みに戻り、PC が居ないまま
+/// 鳴り続ける
 pub fn new_monitor(reset_code: i32) -> SharedMonitor {
     let monitor = if alc_hub_core::crashlog::is_usb_serial_reset(reset_code)
         && alarm::restore_armed_flag()
@@ -31,6 +36,9 @@ pub fn new_monitor(reset_code: i32) -> SharedMonitor {
         alc_hub_common::evtlog::emit(&format!("EVT ALARM_RESTORED reset={reset_code}"));
         AlarmMonitor::with_boot_grace(Some(SILENCE_MS))
     } else {
+        if !alc_hub_core::crashlog::is_usb_serial_reset(reset_code) {
+            alarm::clear_armed_flag();
+        }
         AlarmMonitor::with_boot_grace(None)
     };
     Arc::new(Mutex::new(monitor))
@@ -41,8 +49,18 @@ pub fn new_monitor(reset_code: i32) -> SharedMonitor {
 ///
 /// `emit_lines = false` — Vein のポートへ `EVT ALARM` を出さない。状態は `STATUS` の
 /// `ALARM=…` で渡す (console.rs)
+///
+/// # 自分での再起動 (Refs ippoan/alc-app#1324)
+///
+/// - **処理が止まったとき**: このスレッドを task WDT で見張る (60 秒 + panic、sdkconfig.defaults)。
+///   ここは 50ms ごとに回り、待つのは短い lock と、短い時間で諦める USB の書き込みだけなので、
+///   60 秒止まるのは端末ごと固まったときだけ。main のループは見ない (NFC が空回りで固まると
+///   main も飢え、回数に上限の無い再起動になる)。OTA の間は `OtaWdtPause` が外す
+/// - **PC からの合図が途切れたとき**: 最後の合図から 5 分 (`alc_hub_core::self_reboot::SilenceWatch`)。
+///   それまでは今までどおり鳴る。OTA と、指静脈の依頼を処理している間はしない
 pub fn start(
     monitor: SharedMonitor,
+    vein: vein::Link,
     speaker: Option<Sender<Sound>>,
     button_pin: Gpio41<'static>,
 ) -> Result<()> {
@@ -56,8 +74,15 @@ pub fn start(
             let mut raw_pressed = false;
             let mut streak: u8 = 0;
             let mut pressed = false;
+            let mut silence = SilenceWatch::default();
+            wdt::subscribe_current_as_ui();
             loop {
                 FreeRtos::delay_ms(TICK_MS);
+                // OTA の間は見張りから外れていて、feed すると IDF が毎回エラーをログに出す
+                let ota = wdt::ui_paused();
+                if !ota {
+                    wdt::feed();
+                }
                 let now = now_ms();
 
                 // デバウンス: 同じ読みが続いたときだけ確定を動かす (VoiceS3R と同じ)
@@ -77,6 +102,7 @@ pub fn start(
                 // lock 失敗 (コンソールスレッドが panic した) なら判定は進められない。
                 // ログだけ残してループは回し続ける
                 let mut actions = Vec::new();
+                let mut silence_from = None;
                 match monitor.lock() {
                     Ok(mut m) => {
                         if button_edge {
@@ -90,10 +116,15 @@ pub fn start(
                             actions.extend(pressed);
                         }
                         actions.extend(m.tick(now));
+                        silence_from = m.silence_from();
                     }
                     Err(e) => log::error!("alarm: monitor の lock に失敗: {e}"),
                 }
                 alarm::run_actions(actions, &speaker, false);
+                if silence.due(now, silence_from, ota || vein.is_busy()) {
+                    alc_hub_common::evtlog::emit("EVT USB_SILENCE_REBOOT");
+                    self_reboot::reboot(Cause::UsbSilence);
+                }
             }
         })?;
     Ok(())

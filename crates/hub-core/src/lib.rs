@@ -37,6 +37,7 @@ pub mod printer;
 pub mod protocol;
 pub mod pwalog;
 pub mod rtc;
+pub mod self_reboot;
 pub mod session;
 pub mod tenko;
 pub mod tenko_prompt;
