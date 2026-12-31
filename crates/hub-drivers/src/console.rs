@@ -15,7 +15,7 @@
 //! | [`take_line`] | 受信バッファから 1 行を切り出す (改行待ち + ゴミ捨て) |
 //! | [`spawn_reader`] | stdin を読んで行ごとにコールバックを呼ぶスレッド (`OTA SERIAL` の後は生バイトを OTA へ渡す) |
 //! | [`spawn_reader_improv`] | 同上 + 行に混じる Improv フレーム (Wi-Fi 設定) も受ける (CoreS3 と Wi-Fi 機) |
-//! | [`handle_wifi_cfg`] | `CFG GET` / `CFG SET` / `WIFI TEST` (CoreS3 と Wi-Fi 機) |
+//! | [`handle_wifi_cfg`] | `CFG GET` / `CFG SET` / `WIFI TEST` / `WIFI SCAN` (CoreS3 と Wi-Fi 機) |
 //! | [`feed_serial_ota`] | `OTA SERIAL` の後の生バイトを OTA へ渡す (reader が行を切り出す前に呼ぶ) |
 //! | [`start_common`] | 機種固有の分岐を持たない機の入口 (上記の共通分だけを連結する) |
 //! | [`handle_common`] | 機種に依らないコマンド (PING / DEVICE / HEAP / LOG / AUTH / WS) |
@@ -773,7 +773,8 @@ pub fn start_common(
     })
 }
 
-/// 設定の読み書き (`CFG GET` / `CFG SET`) と Wi-Fi の接続テスト (`WIFI TEST`)。
+/// 設定の読み書き (`CFG GET` / `CFG SET`) と Wi-Fi の接続テスト (`WIFI TEST`)・
+/// 周りの一覧 (`WIFI SCAN`)。
 /// Wi-Fi を持つ機の共通実装。`wifi` が `None` のビルド (CoreS3 の `lan`、#217) は
 /// 接続テストだけを断る。`on_rotation` は画面の向きが入っていたときに呼ぶ
 /// (画面の無い機は何もしない)
@@ -828,6 +829,12 @@ pub fn handle_wifi_cfg(
                 ),
             }
         }
+        // 周りの Wi-Fi の一覧。SSID を含むので println のまま (evtlog の例外、#215)
+        HostCommand::WifiScan => match wifi.map(Wifi::scan) {
+            Some(Ok(aps)) => println!("{}", alc_hub_core::wifi_scan::line(&aps)),
+            Some(Err(e)) => println!("ERR WIFI SCAN: {e:#}"),
+            None => println!("ERR WIFI SCAN: lan"),
+        },
         other => return Some(other),
     }
     None

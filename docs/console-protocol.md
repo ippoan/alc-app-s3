@@ -166,7 +166,7 @@ heartbeat を受けない機体 (キオスクの Vein Station) は武装しな�
 `handle_ota_serial`) → `handle_omron` → `handle_pair` → 機種固有分岐 → 最後まで
 捌かれなければ `ERR UNSUPPORTED (<kind>)`。CoreS3 と `env` は Improv のバイナリフレームを
 混ぜるので `spawn_reader` の代わりに `spawn_reader_improv` を使い、`CFG GET` / `CFG SET` /
-`WIFI TEST` を `handle_wifi_cfg` で捌く。以降の連結は同じ。
+`WIFI TEST` / `WIFI SCAN` (`WIFI SCAN [{"ssid":"…","rssi":-50,"auth":true},…]`、強い順に 20 件まで) を `handle_wifi_cfg` で捌く。以降の連結は同じ。
 
 `env` だけが受けるもの: `ENV URL <https://…>` (送り先) と `ENV TOKEN <小文字 hex 64 文字>`
 (端末の鍵) と `ENV WIFI {"rev":<番号>,"wifi":{"ssid":"…","password":"…"}}` (次に試す Wi-Fi)。

@@ -173,3 +173,7 @@ type = "unit"
 [[file]]
 path = "crates/hub-core/src/wdt_gate.rs"
 type = "unit"
+
+[[file]]
+path = "crates/hub-core/src/wifi_scan.rs"
+type = "unit"

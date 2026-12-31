@@ -24,14 +24,12 @@ use esp_idf_svc::{
 use alc_hub_common::settings::Settings;
 use alc_hub_common::status::{now_ms, SharedStatus};
 use alc_hub_core::coex::RadioCoex;
+use alc_hub_core::wifi_scan::{self, ScanEntry};
 
 /// 接続 (アソシエーション + DHCP) の待ち時間上限。
 /// 単一 2.4GHz 無線を BLE (医療機器・優先) と共有するため、接続失敗時に
 /// radio を長く占有しないよう短めにする (BLE スキャンへの妨害を減らす)。
 const CONNECT_TIMEOUT_MS: u64 = 8_000;
-
-/// スキャン結果 1 件: (SSID, RSSI, 認証あり)
-pub type ScanEntry = (String, i8, bool);
 
 #[derive(Clone)]
 pub struct Wifi {
@@ -131,12 +129,13 @@ impl Wifi {
         Ok(ip)
     }
 
-    /// 周辺ネットワークのスキャン (Improv の REQUEST_SCAN 用)
+    /// 周辺ネットワークのスキャン (`WIFI SCAN` と Improv の REQUEST_SCAN 用)。
+    /// 電波の強い順で、名前の無いもの・重複は除いてある
     pub fn scan(&self) -> Result<Vec<ScanEntry>> {
         self.coex.set_wifi_busy(true);
         let result = self.scan_inner();
         self.coex.set_wifi_busy(false);
-        result
+        result.map(wifi_scan::tidy)
     }
 
     fn scan_inner(&self) -> Result<Vec<ScanEntry>> {
