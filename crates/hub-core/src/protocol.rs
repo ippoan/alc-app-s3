@@ -542,7 +542,7 @@ pub fn parse_line(line: &str, default_qr_timeout_ms: u64) -> Result<Option<HostC
             _ => return Err("ERR ROTATE: 0|90|180|270 が必要です".into()),
         },
         "STATUS" => HostCommand::Status,
-        "ENV" => HostCommand::Env(crate::env::EnvCommand::parse(it)?),
+        "ENV" => HostCommand::Env(crate::env::EnvCommand::parse(&line[cmd.len()..])?),
         "DEVICE" => HostCommand::Device,
         "HEAP" => match it.next().map(|s| s.to_ascii_uppercase()).as_deref() {
             None => HostCommand::Heap,

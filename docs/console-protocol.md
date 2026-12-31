@@ -120,7 +120,7 @@ CoreS3 だけ (`crates/hub-core/src/board.rs`)。板種は起動後に変わら�
 | `atoms3-print` | `STATUS LAN=1 IP=192.168.x.x PRINTER=host:9100 VER=…` |
 | `timecard` | `STATUS LAN=1 IP=192.168.x.x VER=… CLOCK=1 EPOCH=…` (`vein` build は行末に ` ALARM=idle/none/-/0` を足す。下の ★) |
 | `alarm` | `STATUS alarm state=idle cause=none hb_age_ms=1200 VER=…` |
-| `env` | `STATUS WIFI=1 IP=192.168.x.x T=23.45 H=45.67 P=1013.25 QUEUED=0 SENT=12 TOKEN=1 VER=…` (読めない値は `-`) |
+| `env` | `STATUS WIFI=1 IP=192.168.x.x T=23.45 H=45.67 P=1013.25 QUEUED=0 SENT=12 TOKEN=1 MAC=0123456789ab VER=…` (読めない値は `-`) |
 | `bp-station` | 持たない — `ERR UNSUPPORTED (bp-station)` |
 
 ★ 警告デバイスの `STATUS alarm …` は、**かつて先頭 2 トークンで機種識別に
@@ -169,7 +169,9 @@ heartbeat を受けない機体 (キオスクの Vein Station) は武装しな�
 `WIFI TEST` を `handle_wifi_cfg` で捌く。以降の連結は同じ。
 
 `env` だけが受けるもの: `ENV URL <https://…>` (送り先) と `ENV TOKEN <小文字 hex 64 文字>`
-(端末の鍵)。どちらも `OK ENV` を返し、鍵は応答にもログにも出さない。
+(端末の鍵) と `ENV WIFI {"rev":<番号>,"wifi":{"ssid":"…","password":"…"}}` (次に試す Wi-Fi)。
+どれも `OK ENV` を返し、鍵とパスワードは応答にもログにも出さない。`ENV WIFI` は試し終えると
+`EVT ENV_WIFI rev=<番号> ok=<0|1>` を出す (送信が受理されたときだけ 1。だめなら元の Wi-Fi に戻る)。
 
 | コマンド | `handle_common` (全機種共通) |
 |---|---|

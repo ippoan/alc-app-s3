@@ -68,11 +68,11 @@ fn main() -> Result<()> {
     // 起動ごとの番号は乱数。NVS の起動カウンタは書き込みに失敗すると 0 を返し、
     // 起動をまたいで (boot, seq) が重なって測定が重複扱いで捨てられる
     let boot = unsafe { esp_idf_svc::sys::esp_random() };
-    let snapshot = env::start(i2c, Arc::clone(&status), settings.clone(), boot)?;
+    let env = env::start(i2c, wifi.clone(), Arc::clone(&status), settings.clone(), boot)?;
 
     // シリアル OTA の確定待ちの見張り。コンソールより前に立てる (atoms3-alarm と同じ)
     ota::spawn_serial_confirm_watch(settings.clone());
-    console::start(snapshot, status, settings.clone(), wifi.clone(), improv)?;
+    console::start(env, status, settings.clone(), wifi.clone(), improv)?;
     wifi.spawn_keepalive(settings)?;
 
     // 仕事は全部スレッドが持つ。main は抜けない (抜けると Peripherals が落ちる)

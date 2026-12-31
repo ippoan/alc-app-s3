@@ -402,15 +402,16 @@ impl Settings {
         (!s.is_empty()).then(|| s.to_string())
     }
 
-    /// `ENV …` を保存する (値の形は `EnvCommand::parse` が検査済み)
-    pub fn set_env(&self, command: &alc_hub_core::env::EnvCommand) -> Result<()> {
-        use alc_hub_core::env::EnvCommand;
+    /// `ENV URL` を保存する (形は `EnvCommand::parse` が検査済み)
+    pub fn set_env_url(&self, url: &str) -> Result<()> {
         let nvs = self.nvs.lock().expect("settings nvs lock");
-        match command {
-            EnvCommand::Url(url) => nvs.set_str(KEY_ENV_URL, url)?,
-            EnvCommand::Token(token) => nvs.set_str(KEY_ENV_TOKEN, token)?,
-        }
-        Ok(())
+        Ok(nvs.set_str(KEY_ENV_URL, url)?)
+    }
+
+    /// `ENV TOKEN` を保存する (同上)
+    pub fn set_env_token(&self, token: &str) -> Result<()> {
+        let nvs = self.nvs.lock().expect("settings nvs lock");
+        Ok(nvs.set_str(KEY_ENV_TOKEN, token)?)
     }
 
     pub fn set_ws_url(&self, url: &str) -> Result<()> {

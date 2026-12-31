@@ -12,6 +12,8 @@ use std::collections::VecDeque;
 
 use serde_json::{json, Value};
 
+use crate::cfg::{DeviceConfig, WifiConfig};
+
 /// SHT30 の I2C アドレス
 pub const SHT30_ADDR: u8 = 0x44;
 /// SHT30 の単発測定 (繰り返し精度 高・clock stretch なし)
@@ -202,9 +204,16 @@ impl Backlog {
         self.items.is_empty()
     }
 
-    /// 古い方から `max` 件までの送信本文と、入れた件数。**0 件でも本文は作る** —
+    /// 古い方から `max` 件までの送信本文と、入れた件数。`wifi_result` は試し終えた Wi-Fi の
+    /// (番号, 使えたか)。**0 件でも本文は作る** —
     /// 測れていなくても、版の報告と更新の受け取りは続けるため
-    pub fn body(&self, max: usize, now_ms: u64, id: &Identity) -> (String, usize) {
+    pub fn body(
+        &self,
+        max: usize,
+        now_ms: u64,
+        id: &Identity,
+        wifi_result: Option<(u32, bool)>,
+    ) -> (String, usize) {
         let samples: Vec<Value> = self
             .items
             .iter()
@@ -226,6 +235,7 @@ impl Backlog {
             "version": id.version,
             "slot": id.slot,
             "samples": samples,
+            "wifi_result": wifi_result.map(|(rev, ok)| json!({ "rev": rev, "ok": ok })),
         });
         (body.to_string(), count)
     }
@@ -251,16 +261,52 @@ fn round2(v: f32) -> f64 {
     (f64::from(v) * 100.0).round() / 100.0
 }
 
-/// 送信への返事から更新の指示 (イメージの URL) を取り出す。
-///
-/// **送り先 (`base`) の下の URL だけ受ける** — 返事が書き換わっても、よそのイメージを
-/// 取りに行かない。形が違う・指示が無いときは None
-pub fn ota_url(reply: &str, base: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(reply).ok()?;
-    let url = v.get("ota")?.get("url")?.as_str()?;
-    url.strip_prefix(base.trim_end_matches('/'))?
-        .starts_with('/')
-        .then(|| url.to_string())
+/// 次に試す Wi-Fi。`{"rev":3,"wifi":{"ssid":"…","password":"…"}}`
+/// (形の検査は `CFG SET` と同じ [`DeviceConfig::from_json`])。送信の返事と、USB の
+/// `ENV WIFI` のどちらから来ても同じ形
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiOffer {
+    /// サーバーが振る番号。同じ番号は 2 度試さない
+    pub rev: u32,
+    pub wifi: WifiConfig,
+}
+
+impl WifiOffer {
+    fn parse(json: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(json).ok()?;
+        let rev = u32::try_from(v.get("rev")?.as_u64()?).ok()?;
+        let wifi = DeviceConfig::from_json(json).ok()?.wifi?;
+        Some(Self { rev, wifi })
+    }
+}
+
+/// 送信への返事
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Reply {
+    /// 更新のイメージの URL
+    pub ota_url: Option<String>,
+    pub wifi: Option<WifiOffer>,
+}
+
+impl Reply {
+    /// 読めない欄は無いものとして扱う。
+    ///
+    /// 更新の URL は**送り先 (`base`) の下だけ受ける** — 返事が書き換わっても、よその
+    /// イメージを取りに行かない
+    pub fn parse(reply: &str, base: &str) -> Self {
+        let v: Value = serde_json::from_str(reply).unwrap_or_default();
+        let ota_url = v["ota"]["url"]
+            .as_str()
+            .filter(|url| {
+                url.strip_prefix(base.trim_end_matches('/'))
+                    .is_some_and(|path| path.starts_with('/'))
+            })
+            .map(str::to_string);
+        Self {
+            ota_url,
+            wifi: WifiOffer::parse(&v["wifi"].to_string()),
+        }
+    }
 }
 
 /// `ENV …` コマンド (送り先と端末の鍵の設定)
@@ -270,19 +316,27 @@ pub enum EnvCommand {
     Url(String),
     /// 端末の鍵 (小文字 hex 64 文字)。応答・ログに出さない
     Token(String),
+    /// 次に試す Wi-Fi。結果は `EVT ENV_WIFI rev=<番号> ok=<0|1>`
+    Wifi(WifiOffer),
 }
 
 impl EnvCommand {
-    /// `ENV` に続く部分を解釈する。エラーは値を含めない (鍵の打ち間違いを写さない)
-    pub fn parse<'a>(mut args: impl Iterator<Item = &'a str>) -> Result<Self, String> {
-        let sub = args.next().unwrap_or("").to_ascii_uppercase();
-        match (sub.as_str(), args.next(), args.next()) {
-            ("URL", Some(url), None) if url.starts_with("https://") && url.len() < 160 => {
-                Ok(Self::Url(url.trim_end_matches('/').to_string()))
-            }
-            ("TOKEN", Some(t), None) if valid_token(t) => Ok(Self::Token(t.to_string())),
-            _ => Err("ERR ENV: URL <https://…> か TOKEN <小文字 hex 64 文字> が必要です".into()),
-        }
+    /// `ENV` に続く部分を解釈する。エラーは値を含めない (鍵やパスワードを写さない)
+    pub fn parse(args: &str) -> Result<Self, String> {
+        let (sub, value) = args.trim().split_once(char::is_whitespace).unwrap_or_default();
+        let value = value.trim();
+        let command = match sub.to_ascii_uppercase().as_str() {
+            "URL" => (value.starts_with("https://")
+                && value.len() < 160
+                && !value.contains(char::is_whitespace))
+            .then(|| Self::Url(value.trim_end_matches('/').to_string())),
+            "TOKEN" => valid_token(value).then(|| Self::Token(value.to_string())),
+            "WIFI" => WifiOffer::parse(value).map(Self::Wifi),
+            _ => None,
+        };
+        command.ok_or_else(|| {
+            "ERR ENV: URL <https://…> か TOKEN <小文字 hex 64 文字> か WIFI <json> が必要です".into()
+        })
     }
 }
 
@@ -375,13 +429,14 @@ mod tests {
             b.push(u64::from(i) * 1000, reading(f32::from(i) + 0.126));
         }
         assert_eq!(b.len(), 2);
-        let (body, n) = b.body(1, 5000, &id());
+        let (body, n) = b.body(1, 5000, &id(), Some((3, true)));
         assert_eq!(n, 1);
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["mac"], "0123456789ab");
         assert_eq!(v["boot"], 7);
         assert_eq!(v["version"], "0.1.0+abc");
         assert_eq!(v["slot"], "ota_0");
+        assert_eq!(v["wifi_result"], json!({ "rev": 3, "ok": true }));
         // 0 番は捨てられ、1 番が先頭
         assert_eq!(v["samples"][0]["seq"], 1);
         assert_eq!(v["samples"][0]["age_ms"], 4000);
@@ -390,18 +445,21 @@ mod tests {
         b.ack(1);
         assert_eq!(b.len(), 1);
         b.ack(9); // 多すぎても落ちない
-        let (body, n) = b.body(10, 0, &id());
+        let (body, n) = b.body(10, 0, &id(), None);
         assert_eq!(n, 0);
-        assert!(body.contains(r#""samples":[]"#));
+        assert!(body.contains(r#""samples":[]"#) && body.contains(r#""wifi_result":null"#));
     }
 
     #[test]
-    fn ota_url_only_under_base() {
+    fn reply_takes_ota_only_under_base() {
         let base = "https://env.example.com/";
-        let ok = r#"{"ota":{"url":"https://env.example.com/v1/firmware/a.bin"}}"#;
+        let ok = r#"{"ota":{"url":"https://env.example.com/v1/firmware/a.bin"},"wifi":null}"#;
         assert_eq!(
-            ota_url(ok, base).as_deref(),
-            Some("https://env.example.com/v1/firmware/a.bin")
+            Reply::parse(ok, base),
+            Reply {
+                ota_url: Some("https://env.example.com/v1/firmware/a.bin".into()),
+                wifi: None
+            }
         );
         for bad in [
             "",
@@ -411,33 +469,63 @@ mod tests {
             r#"{"ota":{"url":"https://evil.example.com/a.bin"}}"#,
             r#"{"ota":{"url":"https://env.example.com.evil.example/a.bin"}}"#,
         ] {
-            assert_eq!(ota_url(bad, base), None, "{bad}");
+            assert_eq!(Reply::parse(bad, base), Reply::default(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wifi_offer_is_same_from_reply_and_usb() {
+        let offer = r#"{"rev":3,"wifi":{"ssid":"my  AP","password":"a b"}}"#;
+        let want = WifiOffer {
+            rev: 3,
+            wifi: WifiConfig {
+                ssid: "my  AP".into(),
+                password: "a b".into(),
+            },
+        };
+        let reply = Reply::parse(&format!(r#"{{"wifi":{offer}}}"#), "https://x");
+        assert_eq!(reply.wifi, Some(want.clone()));
+        assert_eq!(
+            EnvCommand::parse(&format!("WIFI {offer}")),
+            Ok(EnvCommand::Wifi(want))
+        );
+        for bad in [
+            "x",
+            "{}",
+            r#"{"rev":"3"}"#,
+            r#"{"rev":4294967296}"#,
+            r#"{"rev":3}"#,
+            r#"{"rev":3,"wifi":{"ssid":""}}"#,
+        ] {
+            assert_eq!(WifiOffer::parse(bad), None, "{bad}");
         }
     }
 
     #[test]
     fn command_parses_and_never_echoes() {
-        let parse = |s: &str| EnvCommand::parse(s.split_whitespace());
         assert_eq!(
-            parse("url https://env.example.com/"),
+            EnvCommand::parse("url https://env.example.com/"),
             Ok(EnvCommand::Url("https://env.example.com".into()))
         );
         let token = "0a".repeat(32);
         assert_eq!(
-            parse(&format!("TOKEN {token}")),
+            EnvCommand::parse(&format!("TOKEN {token}")),
             Ok(EnvCommand::Token(token.clone()))
         );
         for bad in [
             String::new(),
             "URL http://x".into(),
+            "URL https://x y".into(),
             "TOKEN 12SECRET".into(),
             format!("TOKEN {token} x"),
-            format!("TOKEN {}", "G".repeat(64)),
+            "WIFI SECRET".into(),
+            "NOPE x".into(),
         ] {
-            let e = parse(&bad).unwrap_err();
+            let e = EnvCommand::parse(&bad).unwrap_err();
             assert!(e.starts_with("ERR ENV:") && !e.contains("SECRET"));
         }
     }
+
     const REF_CALIB: [u8; 25] = [
         0xEE, 0x3A, 0xF9, 0x10, 0x05, 0x20, 0xE6, 0x7C, 0x01, 0xD4, 0xF5, 0x62, 0x09,
         0xB0, 0xF9, 0x4E, 0x03, 0x15, 0xFA, 0xC1, 0x0C, 0x33, 0xFD, 0x08, 0x5B,
