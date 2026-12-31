@@ -460,8 +460,8 @@ jobs:
             flash_size: 8mb
             partition_table: crates/atoms3-alarm/partitions.csv
             cache_key: build-alarm-s3r-nfc
-          # 環境センサー端末。**Pages には載せない** (配布は専用の Worker から Wi-Fi OTA)。
-          # この leg は check 側の cache を main で warm し、artifact を残すためにある
+          # 環境センサー端末。最初の書き込みは alc-app の管理画面「環境センサー」が Pages から取る
+          # (manifest-env.json)。その後の更新は専用の Worker (ippoan/env-sensor) から Wi-Fi OTA
           - name: atoms3-env
             bin: alc-hub-atoms3-env
             build_env: 'ESP_IDF_SYS_ROOT_CRATE=alc-hub-atoms3-env'
@@ -898,6 +898,8 @@ jobs:
           echo "timecard_version=$TIMECARD_VERSION" >> "$GITHUB_OUTPUT"
           ALARM_VERSION=$(grep '^version' crates/atoms3-alarm/Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')
           echo "alarm_version=$ALARM_VERSION" >> "$GITHUB_OUTPUT"
+          ENV_VERSION=$(grep '^version' crates/atoms3-env/Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')
+          echo "env_version=$ENV_VERSION" >> "$GITHUB_OUTPUT"
           NFC_VERSION=$(grep '^version' crates/atoms3-nfc/Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')
           echo "nfc_version=$NFC_VERSION" >> "$GITHUB_OUTPUT"
           C6_VERSION=$(grep '^version' crates/c6-station/Cargo.toml | head -1 | sed 's/version *= *"\(.*\)"/\1/')
@@ -961,6 +963,9 @@ jobs:
           cp alc-hub-atoms3-alarm-main.bin _site/firmware/
           cp alc-hub-atoms3-alarm-merged.bin _site/firmware/
           cp alc-hub-atoms3-alarm-app.bin _site/firmware/
+          cp alc-hub-atoms3-env-boot.bin _site/firmware/
+          cp alc-hub-atoms3-env-main.bin _site/firmware/
+          cp alc-hub-atoms3-env-app.bin _site/firmware/
           # 血圧計用 PC の測定台 (Refs ippoan/alc-app#353)。ベンチ検証機 (AtomS3 Lite)
           # と同じ bin 名なので、build job 側で `-s3r-` を挟んである
           cp alc-hub-atoms3-nfc-s3r-boot.bin _site/firmware/
@@ -1003,6 +1008,9 @@ jobs:
           # 点呼端末の警告デバイス (#135)。timecard と同じく **dev チャネルは出さない**
           sed "s/\"version\": \"[^\"]*\"/\"version\": \"${{ steps.version.outputs.alarm_version }}+$SHORT_SHA\"/" \
             docs/manifest-alarm.json > _site/manifest-alarm.json
+          # 環境センサー端末 (alc-app の管理画面が読む。書き込みページは作らない)
+          sed "s/\"version\": \"[^\"]*\"/\"version\": \"${{ steps.version.outputs.env_version }}+$SHORT_SHA\"/" \
+            docs/manifest-env.json > _site/manifest-env.json
           # 血圧計用 PC の測定台 (Refs ippoan/alc-app#353)。**timecard の亜種にしない**
           # (独立機種。亜種にすると auth-worker 側の version 突合が壊れる)。
           # timecard / alarm と同じく **dev チャネルは出さない**
@@ -1014,7 +1022,7 @@ jobs:
           # Pages は max-age=600。path が毎回同じだとブラウザの HTTP キャッシュの古い bin を
           # 書くため、配布ごとに URL を変える (Refs ippoan/alc-app#436)
           sed -i 's#"path": "\(firmware/[^"]*\.bin\)"#"path": "\1?v='"$SHORT_SHA"'"#' _site/manifest*.json
-          cat _site/manifest.json _site/manifest-dev.json _site/manifest-wifi.json _site/manifest-atoms3-print.json _site/manifest-timecard.json _site/manifest-timecard-station.json _site/manifest-timecard-vein-r12-b.json _site/manifest-timecard-vein-gps.json _site/manifest-alarm.json _site/manifest-nfc.json _site/manifest-station-c6.json
+          cat _site/manifest.json _site/manifest-dev.json _site/manifest-wifi.json _site/manifest-atoms3-print.json _site/manifest-timecard.json _site/manifest-timecard-station.json _site/manifest-timecard-vein-r12-b.json _site/manifest-timecard-vein-gps.json _site/manifest-alarm.json _site/manifest-env.json _site/manifest-nfc.json _site/manifest-station-c6.json
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
