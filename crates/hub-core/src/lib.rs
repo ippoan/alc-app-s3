@@ -16,6 +16,7 @@ pub mod coex;
 pub mod crashlog;
 pub mod desfire;
 pub mod device;
+pub mod env;
 pub mod fc1200;
 pub mod gps;
 pub mod gps_report;

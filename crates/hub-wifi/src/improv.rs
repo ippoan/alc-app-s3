@@ -19,11 +19,24 @@ pub struct Improv {
     wifi: Wifi,
     status: SharedStatus,
     provisioned: bool,
+    /// ファームの名前 (`REQUEST_INFO` の応答)
+    firmware: &'static str,
+    /// 機種の名前 (同上)
+    device: &'static str,
 }
 
 impl Improv {
-    pub fn new(settings: Settings, wifi: Wifi, status: SharedStatus, provisioned: bool) -> Self {
+    pub fn new(
+        settings: Settings,
+        wifi: Wifi,
+        status: SharedStatus,
+        firmware: &'static str,
+        device: &'static str,
+    ) -> Self {
+        let provisioned = settings.wifi_credentials().is_some();
         Self {
+            firmware,
+            device,
             settings,
             wifi,
             status,
@@ -63,10 +76,10 @@ impl Improv {
                 send(&proto::build_rpc_result(
                     cmd,
                     &[
-                        "alc-hub-cores3",
+                        self.firmware,
                         alc_hub_common::config::firmware_version(),
                         "ESP32-S3",
-                        "M5Stack CoreS3",
+                        self.device,
                     ],
                 ));
             }

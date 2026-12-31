@@ -64,12 +64,8 @@
 //! ログ出力 (`I (123) ...` 等) も同じコンソールに混在するため、ホスト側は
 //! 既知プレフィックス (OK/ERR/PONG/STATUS/FC1200/EVT/`{`) の行のみ解釈すること。
 
-use std::io::Read;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 
-use alc_hub_core::cfg::DeviceConfig;
-use alc_hub_core::improv as improv_proto;
 use alc_hub_core::protocol::{parse_crash_test, parse_line, CrashTest, HostCommand, HostKind, HostStage};
 use anyhow::Result;
 use esp_idf_svc::hal::delay::FreeRtos;
@@ -86,9 +82,6 @@ use alc_hub_wifi::{improv::Improv, wifi::Wifi};
 
 use crate::console;
 
-/// `EVT IMPROV_UNAVAILABLE` を出したか (Improv を持たないビルドで 1 回だけ出す)
-static IMPROV_UNAVAILABLE_SENT: AtomicBool = AtomicBool::new(false);
-
 /// `wifi` / `improv` は Wi-Fi を起こさないビルド (`lan`、#217) では `None`。
 /// `flavor` は root crate が決めたビルド種別の語 (`DEVICE … FLAVOR=`、Refs #279)
 #[allow(clippy::too_many_arguments)]
@@ -100,124 +93,22 @@ pub fn start(
     wifi: Option<Wifi>,
     pair_flag: PairFlag,
     bp_unbond_flag: BpUnbondFlag,
-    mut improv: Option<Improv>,
+    improv: Option<Improv>,
     alarm: SharedMonitor,
 ) -> Result<()> {
-    // stdin のブロッキング読み出しを可能にする (console.rs と同じ設置)。
-    // 本 crate は Improv (バイナリフレーム) を混ぜるため console::spawn_reader は
-    // 使わず、行の切り出し (console::take_line) とシリアル OTA の生バイトの
-    // 受け渡し (console::feed_serial_ota) を共有する。シリアル OTA を受けるので
-    // 受信リングは広い方 (チャンクを丸ごと受ける。Refs ippoan/alc-app#425)
-    crate::console::install_usb_serial_jtag_rx(crate::console::USB_RX_BUFFER_SERIAL_OTA_BYTES);
-
-    crate::task::name_next(c"host_link");
-    std::thread::Builder::new()
-        .name("host_link".into())
-        .stack_size(12 * 1024)
-        .spawn(move || {
-            let mut chunk = [0u8; 64];
-            let mut acc: Vec<u8> = Vec::new();
-            // シリアル OTA の生バイトの受け口 (受信中だけ Some)
-            let mut raw: Option<crate::ota::SerialSink> = None;
-            loop {
-                match std::io::stdin().lock().read(&mut chunk) {
-                    Ok(0) => FreeRtos::delay_ms(20),
-                    Ok(n) => {
-                        acc.extend_from_slice(&chunk[..n]);
-                        drain_buffer(
-                            flavor,
-                            &mut acc,
-                            &mut raw,
-                            &tx,
-                            &status,
-                            &settings,
-                            wifi.as_ref(),
-                            &pair_flag,
-                            &bp_unbond_flag,
-                            &mut improv,
-                            &alarm,
-                        );
-                    }
-                    Err(_) => FreeRtos::delay_ms(100),
-                }
-            }
-        })?;
-    Ok(())
-}
-
-/// バッファ先頭から処理できる単位 (IMPROV フレーム / テキスト行) を消費する。
-///
-/// シリアル OTA の受信中 (`raw` が `Some`) は、**IMPROV の振り分けより先に**
-/// 生バイトとして OTA へ渡す (Refs ippoan/alc-app#403)。受け切る・失敗する・
-/// 時間切れになる、のどれで終わっても `console::feed_serial_ota` が `raw` を
-/// `None` に戻すので、振り分けはそこから元どおり働く
-#[allow(clippy::too_many_arguments)]
-fn drain_buffer(
-    flavor: &'static str,
-    acc: &mut Vec<u8>,
-    raw: &mut Option<crate::ota::SerialSink>,
-    tx: &Sender<UiCommand>,
-    status: &SharedStatus,
-    settings: &Settings,
-    wifi: Option<&Wifi>,
-    pair_flag: &PairFlag,
-    bp_unbond_flag: &BpUnbondFlag,
-    improv: &mut Option<Improv>,
-    alarm: &SharedMonitor,
-) {
-    loop {
-        if console::feed_serial_ota(raw, acc) {
-            return; // 続きのバイトを待つ
-        }
-        if acc.is_empty() {
-            return;
-        }
-        match improv_proto::try_parse(acc) {
-            improv_proto::Frame::Packet {
-                ptype,
-                data,
-                consumed,
-            } => {
-                match improv {
-                    Some(improv) => improv.handle_packet(ptype, &data),
-                    None => {
-                        if !IMPROV_UNAVAILABLE_SENT.swap(true, Ordering::Relaxed) {
-                            alc_hub_common::evtlog::emit("EVT IMPROV_UNAVAILABLE lan");
-                        }
-                    }
-                }
-                acc.drain(..consumed);
-            }
-            improv_proto::Frame::Corrupt { consumed } => {
-                acc.drain(..consumed);
-            }
-            improv_proto::Frame::NeedMore => return,
-            improv_proto::Frame::NotImprov => {
-                // テキスト行として改行まで処理
-                let Some(line) = console::take_line(acc) else {
-                    console::discard_overlong(acc);
-                    return;
-                };
-                // 応答を必ず行頭から出す (#268)。途中で終わっているログ行が
-                // あっても、ホストの行分割がここで切ってくれる
-                alc_hub_common::hostout::begin_line();
-                handle_line(
-                    flavor,
-                    &line,
-                    tx,
-                    status,
-                    settings,
-                    wifi,
-                    pair_flag,
-                    bp_unbond_flag,
-                    alarm,
-                );
-                // いまの行が `OTA SERIAL` を受け入れていれば、続きは生バイト
-                // (コマンドはこのスレッドの上で捌くので、受け口は必ず置かれている)
-                *raw = crate::ota::take_serial_sink();
-            }
-        }
-    }
+    console::spawn_reader_improv(c"host_link", 12 * 1024, improv, move |line| {
+        handle_line(
+            flavor,
+            line,
+            &tx,
+            &status,
+            &settings,
+            wifi.as_ref(),
+            &pair_flag,
+            &bp_unbond_flag,
+            &alarm,
+        );
+    })
 }
 
 /// `CRASH TEST` の本体。応答を返してから、わざと落ちる (戻らない)。
@@ -315,6 +206,12 @@ fn handle_line(
     let Some(command) = console::handle_omron(command, status, settings) else {
         return;
     };
+    // 設定 (`CFG`) と `WIFI TEST` も共通実装 (Wi-Fi を持つ機と共有)
+    let Some(command) = console::handle_wifi_cfg(command, status, settings, wifi, |deg| {
+        let _ = tx.send(UiCommand::Rotate(deg));
+    }) else {
+        return;
+    };
 
     match command {
         HostCommand::ShowQr {
@@ -394,48 +291,6 @@ fn handle_line(
                 settings.rotation(),
                 alarm_field,
             );
-        }
-        // 設定エクスポート: 1 行 JSON を CFG プレフィックスで返す
-        HostCommand::CfgGet => println!("CFG {}", settings.export().to_json()),
-        // 設定インポート: パスワードは伏せて応答
-        HostCommand::CfgSet { json } => match DeviceConfig::from_json(&json) {
-            Ok(cfg) => match settings.apply(&cfg) {
-                Ok(()) => {
-                    if let Some(deg) = cfg.rotation {
-                        let _ = tx.send(UiCommand::Rotate(deg));
-                    }
-                    println!("OK CFG");
-                }
-                Err(e) => {
-                    log::error!("host_link: CFG 適用失敗: {e:?}");
-                    println!("ERR CFG: 保存に失敗しました");
-                }
-            },
-            Err(msg) => println!("ERR CFG: {msg}"),
-        },
-        // 保存済み Wi-Fi 設定での接続テスト。失敗時は原因を切り分けて返す
-        HostCommand::WifiTest => {
-            // Wi-Fi を起こさないビルド (`lan`、#217)
-            let Some(wifi) = wifi else {
-                alc_hub_common::evtlog::emit("EVT WIFI_TEST NG lan");
-                return;
-            };
-            match settings.wifi_credentials() {
-                Some((ssid, pass)) => match wifi.connect_with_diagnosis(&ssid, &pass) {
-                    Ok(ip) => alc_hub_common::evtlog::emit(&format!("EVT WIFI_TEST OK {ip}")),
-                    Err(reason) => {
-                        wifi.mark_disconnected();
-                        if let Ok(mut st) = status.lock() {
-                            st.push_event(now_ms(), "WiFi テスト失敗");
-                        }
-                        // SSID を含むので println のまま (evtlog の例外、#215)
-                        println!("EVT WIFI_TEST NG {reason}");
-                    }
-                },
-                None => alc_hub_common::evtlog::emit(
-                    "EVT WIFI_TEST NG 保存済み Wi-Fi 設定がありません",
-                ),
-            }
         }
         // 血圧計のペアリング: 受付を開くよう BLE スレッドへ依頼する。
         // `clear` のボンド消去と EVT PAIR_CLEARED の出力も ble タスク側で行う

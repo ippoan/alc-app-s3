@@ -25,18 +25,15 @@ use alc_hub_core::pairing::{
     parse_hub_token_response, parse_introspect_response, parse_token_response, token_request_body,
     DeviceToken, HubToken, IntrospectResult,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 use esp_idf_svc::hal::delay::FreeRtos;
-use esp_idf_svc::http::client::{Configuration as HttpConfiguration, EspHttpConnection};
 use esp_idf_svc::http::Method;
 
 use alc_hub_common::settings::Settings;
 use alc_hub_common::status::SharedStatus;
 
-/// 応答本文の最大サイズ (JWT を含む /device/token 応答でも十分)
-const MAX_BODY: usize = 8 * 1024;
-/// HTTP タイムアウト
-const HTTP_TIMEOUT_S: u64 = 15;
+use crate::http;
+
 /// AUTH TOKEN 自己診断でネットワーク接続を待つ上限。ポート open のリセット後は
 /// Wi-Fi 再接続に ~30 秒かかるため長めに取る (LAN は数秒で上がる)
 const NETWORK_WAIT_MS: u64 = 45_000;
@@ -187,78 +184,20 @@ pub fn fetch_claim_ticket(settings: &Settings) -> Result<(String, u32), String> 
     Ok((ticket.ticket, ticket.expires_in_s))
 }
 
-/// JSON POST (blocking)。応答の (HTTP status, body) を返す。
-/// レスポンス解釈は純粋部 (pairing.rs) が行うため、非 2xx でも本文を返す
+/// JSON の POST。応答の解釈は純粋部 (pairing.rs) が行うため、非 2xx でも本文を返す
 /// (auth-worker はエラー時も `{"error":...}` を返す)。
 fn post_json(url: &str, body: &str) -> Result<(u16, String)> {
-    let mut conn = EspHttpConnection::new(&HttpConfiguration {
-        crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
-        timeout: Some(core::time::Duration::from_secs(HTTP_TIMEOUT_S)),
-        ..Default::default()
-    })
-    .context("HTTP 接続の初期化に失敗")?;
-
-    let len = body.len().to_string();
-    conn.initiate_request(
-        Method::Post,
-        url,
-        &[
-            ("Content-Type", "application/json"),
-            ("Content-Length", &len),
-        ],
-    )
-    .context("リクエスト送信に失敗")?;
-    conn.write_all(body.as_bytes()).context("本文送信に失敗")?;
-    conn.initiate_response().context("応答受信に失敗")?;
-    read_response(conn)
+    http::request(Method::Post, url, None, Some(body))
 }
 
-/// 本文無しの GET (blocking)。応答の (HTTP status, body) を返す (`mint_machine_token` の nonce 取得)。
+/// 本文無しの GET (`mint_machine_token` の nonce 取得)
 fn get_plain(url: &str) -> Result<(u16, String)> {
-    let mut conn = EspHttpConnection::new(&HttpConfiguration {
-        crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
-        timeout: Some(core::time::Duration::from_secs(HTTP_TIMEOUT_S)),
-        ..Default::default()
-    })
-    .context("HTTP 接続の初期化に失敗")?;
-    conn.initiate_request(Method::Get, url, &[])
-        .context("リクエスト送信に失敗")?;
-    conn.initiate_response().context("応答受信に失敗")?;
-    read_response(conn)
+    http::request(Method::Get, url, None, None)
 }
 
-/// 認証付き・body 無しの POST (blocking)。`fetch_claim_ticket` 専用
+/// 認証付き・body 無しの POST。`fetch_claim_ticket` 専用
 /// (`/device/claim-ticket` は device JWT を Authorization ヘッダで渡すだけで
 /// リクエスト body を取らない)。
 fn post_authed(url: &str, bearer: &str) -> Result<(u16, String)> {
-    let mut conn = EspHttpConnection::new(&HttpConfiguration {
-        crt_bundle_attach: Some(esp_idf_svc::sys::esp_crt_bundle_attach),
-        timeout: Some(core::time::Duration::from_secs(HTTP_TIMEOUT_S)),
-        ..Default::default()
-    })
-    .context("HTTP 接続の初期化に失敗")?;
-
-    let auth = format!("Bearer {bearer}");
-    conn.initiate_request(Method::Post, url, &[("Authorization", &auth)])
-        .context("リクエスト送信に失敗")?;
-    conn.initiate_response().context("応答受信に失敗")?;
-    read_response(conn)
-}
-
-/// 応答本文を読み切り、(HTTP status, body) を返す共通部。
-fn read_response(mut conn: EspHttpConnection) -> Result<(u16, String)> {
-    let status = conn.status();
-    let mut out: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 512];
-    loop {
-        let n = conn.read(&mut buf).context("本文読み出しに失敗")?;
-        if n == 0 {
-            break;
-        }
-        out.extend_from_slice(&buf[..n]);
-        if out.len() > MAX_BODY {
-            anyhow::bail!("応答が大きすぎます");
-        }
-    }
-    Ok((status, String::from_utf8_lossy(&out).into_owned()))
+    http::request(Method::Post, url, Some(bearer), None)
 }

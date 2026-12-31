@@ -21,6 +21,7 @@ use esp_idf_svc::{
     wifi::{AuthMethod, ClientConfiguration, Configuration, EspWifi},
 };
 
+use alc_hub_common::settings::Settings;
 use alc_hub_common::status::{now_ms, SharedStatus};
 use alc_hub_core::coex::RadioCoex;
 
@@ -208,12 +209,24 @@ impl Wifi {
         }
     }
 
-    /// 保存済み認証情報で接続を維持する常駐ループ (別スレッドで回す)。
+    /// [`Self::keepalive`] を専用スレッドで起動する (Wi-Fi を使う機の共通の入口)
+    pub fn spawn_keepalive(&self, settings: Settings) -> Result<()> {
+        let wifi = self.clone();
+        alc_hub_common::task::name_next(c"wifi_keepalive");
+        std::thread::Builder::new()
+            .name("wifi_keepalive".into())
+            .stack_size(8 * 1024)
+            .spawn(move || wifi.keepalive(&settings))?;
+        Ok(())
+    }
+
+    /// 保存済み認証情報で接続を維持する常駐ループ。認証情報は**毎回読む** —
+    /// まだ無ければ保存されるのを待ち、書き換えられたら次の接続から使う。
     /// 切断を検出したら再接続する。単一 2.4GHz 無線を BLE (医療機器・優先) と
     /// 共有するため、失敗が続く場合はバックオフを段階的に伸ばし、Wi-Fi の
     /// 再接続試行が BLE の広告受信を妨げ続けないようにする。
     /// (主経路は LAN Module 13.2 で Wi-Fi は補助)
-    pub fn keepalive(&self, ssid: String, password: String) {
+    fn keepalive(&self, settings: &Settings) {
         const BACKOFF_MIN_MS: u32 = 15_000;
         const BACKOFF_MAX_MS: u32 = 5 * 60_000; // 5 分
         let mut backoff = BACKOFF_MIN_MS;
@@ -223,6 +236,10 @@ impl Wifi {
                 FreeRtos::delay_ms(10_000);
                 continue;
             }
+            let Some((ssid, password)) = settings.wifi_credentials() else {
+                FreeRtos::delay_ms(2_000);
+                continue;
+            };
             match self.connect(&ssid, &password) {
                 Ok(ip) => {
                     log::info!("wifi: (再)接続成功 {ip}");

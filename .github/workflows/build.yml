@@ -167,6 +167,11 @@ jobs:
           - { name: atoms3-alarm,
               cmd: "ESP_IDF_SYS_ROOT_CRATE=alc-hub-atoms3-alarm cargo check --release --locked -p alc-hub-atoms3-alarm",
               cache_key: build-alarm-s3r-nfc }
+          # 環境センサー端末 (VoiceS3R + ENV III)。sdkconfig は Wi-Fi + TLS を PSRAM に載せる
+          # 組で他機と違うので cache_key は別。build の leg (下) と**同じキーにすること**
+          - { name: atoms3-env,
+              cmd: "ESP_IDF_SYS_ROOT_CRATE=alc-hub-atoms3-env cargo check --release --locked -p alc-hub-atoms3-env",
+              cache_key: build-env-s3r }
           # ベンチ検証機 atoms3-nfc (AtomS3 Lite + Unit NFC、#149)。sdkconfig は
           # print / timecard / alarm のどれとも違う (#146 で esp_websocket_client と
           # CERTIFICATE_BUNDLE / TRACE_FACILITY を足した) ため cache_key は**新規**。
@@ -355,7 +360,7 @@ jobs:
 
       # 6 つの main が自分の crate の版を名乗る登録を持つか (hub-common の単体テストは
       # CI で走らないので grep で見る)。leg 共通の検査なので 1 leg だけで回す
-      - name: Verify firmware version registration (6 mains)
+      - name: Verify firmware version registration (7 mains)
         if: matrix.name == 'common'
         run: bash .github/verify-firmware-version-set.sh
 
@@ -455,6 +460,15 @@ jobs:
             flash_size: 8mb
             partition_table: crates/atoms3-alarm/partitions.csv
             cache_key: build-alarm-s3r-nfc
+          # 環境センサー端末。**Pages には載せない** (配布は専用の Worker から Wi-Fi OTA)。
+          # この leg は check 側の cache を main で warm し、artifact を残すためにある
+          - name: atoms3-env
+            bin: alc-hub-atoms3-env
+            build_env: 'ESP_IDF_SYS_ROOT_CRATE=alc-hub-atoms3-env'
+            cargo_args: ''
+            flash_size: 8mb
+            partition_table: crates/atoms3-env/partitions.csv
+            cache_key: build-env-s3r
           # ベンチ検証機 atoms3-nfc (#149)。**配布しない** — Pages にも manifest にも
           # 載せない (assemble-pages は触らない)。build の leg は check 側の cache を
           # main で warm するためだけに要る (check だけだと永久に cold。Refs #63)。

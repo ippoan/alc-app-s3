@@ -19,11 +19,16 @@ pub mod crashlog;
 // 新しい機を足すときは、W5500 が無くてもこの crate がビルドできる状態を保つこと
 #[cfg(esp_idf_eth_spi_ethernet_w5500)]
 pub mod eth_w5500;
+// 環境センサー (ENV III) の読み取りと HTTPS での送信。換算・本文の組み立ては
+// alc_hub_core::env (host test 付き)
+pub mod env;
 #[cfg(feature = "gps")]
 pub mod gps;
 pub mod gw_link;
 pub mod heap;
 pub mod host_link;
+// 短い HTTPS 要求の共通部 (auth_link / env)
+pub mod http;
 // Base LAN PoE v1.2 (CoreS3)。中身は eth_w5500 の薄いラッパ (lan.rs は 47 行で
 // 本体は `eth_w5500::start(...)` 1 行) なので、**上と同じ cfg で揃える**。
 // 揃っていないと W5500 を無効にした sdkconfig で `unresolved import
