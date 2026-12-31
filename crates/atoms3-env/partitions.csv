@@ -1,0 +1,10 @@
+# 環境センサー端末 (Atom VoiceS3R / 8MB flash)。crates/atoms3-alarm・atoms3-timecard と
+# **同一レイアウト** (他機のファームから書き換えても NVS とスロットの位置が変わらない)。
+# 説明は crates/atoms3-alarm/partitions.csv。手焼きでも必ず --partition-table で渡すこと。
+# Name,   Type, SubType, Offset,   Size,   Flags
+nvs,      data, nvs,     0x9000,   0x6000,
+phy_init, data, phy,     0xf000,   0x1000,
+otadata,  data, ota,     0x10000,  0x2000,
+ota_0,    app,  ota_0,   0x20000,  3M,
+ota_1,    app,  ota_1,   0x320000, 3M,
+punchq,   data, nvs,     0x620000, 0x80000,

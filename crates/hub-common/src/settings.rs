@@ -50,6 +50,10 @@ const KEY_OTA_ROLLBACK: &str = "ota_rollback";
 const KEY_OTA_SERIAL: &str = "ota_serial";
 /// cf-alc-recorder WS URL の上書き (`WS URL` コマンド)
 const KEY_WS_URL: &str = "ws_url";
+/// 環境センサーの送り先の上書き (`ENV URL` コマンド)
+const KEY_ENV_URL: &str = "env_url";
+/// 環境センサー端末の鍵 (`ENV TOKEN` コマンド。hex 64 文字)
+const KEY_ENV_TOKEN: &str = "env_token";
 /// プリンター宛先 host:port (印刷ブリッジ、`PRINTER ADDR` コマンド。#38)
 const KEY_PRINTER_ADDR: &str = "printer_addr";
 /// Windows GW (alc-gw) ハブの WS URL (`GW URL` コマンド。alc-app#120)
@@ -378,6 +382,36 @@ impl Settings {
             Ok(Some(s)) if !s.is_empty() => s.to_string(),
             _ => fallback(),
         }
+    }
+
+    /// 環境センサーの送り先 (`ENV URL` で上書き、既定は config 定数)
+    pub fn env_url(&self) -> String {
+        self.env_str(KEY_ENV_URL)
+            .unwrap_or_else(|| crate::config::ENV_URL_DEFAULT.to_string())
+    }
+
+    /// 環境センサー端末の鍵。未設定なら None (送らない)
+    pub fn env_token(&self) -> Option<String> {
+        self.env_str(KEY_ENV_TOKEN)
+    }
+
+    fn env_str(&self, key: &str) -> Option<String> {
+        let nvs = self.nvs.lock().ok()?;
+        let mut buf = [0u8; 160];
+        let s = nvs.get_str(key, &mut buf).ok()??;
+        (!s.is_empty()).then(|| s.to_string())
+    }
+
+    /// `ENV URL` を保存する (形は `EnvCommand::parse` が検査済み)
+    pub fn set_env_url(&self, url: &str) -> Result<()> {
+        let nvs = self.nvs.lock().expect("settings nvs lock");
+        Ok(nvs.set_str(KEY_ENV_URL, url)?)
+    }
+
+    /// `ENV TOKEN` を保存する (同上)
+    pub fn set_env_token(&self, token: &str) -> Result<()> {
+        let nvs = self.nvs.lock().expect("settings nvs lock");
+        Ok(nvs.set_str(KEY_ENV_TOKEN, token)?)
     }
 
     pub fn set_ws_url(&self, url: &str) -> Result<()> {

@@ -204,20 +204,16 @@ fn main() -> Result<()> {
         alc_hub_drivers::ota::use_wifi_image();
         let wifi = wifi::Wifi::new(p.modem, sysloop.clone(), nvs_partition, Arc::clone(&status))?;
         let coex = wifi.coex_handle();
-        let saved_credentials = settings.wifi_credentials();
-        let provisioned = saved_credentials.is_some();
-        if let Some((ssid, pass)) = saved_credentials {
-            // 起動時接続 + 切断検出時の自動再接続を常駐スレッドで維持する。
-            // (単発接続だと BLE との電波競合や AP 瞬断で一度切れると復帰しない)
-            let wifi = wifi.clone();
-            alc_hub_drivers::task::name_next(c"wifi_keepalive");
-            std::thread::Builder::new()
-                .name("wifi_keepalive".into())
-                .stack_size(8 * 1024)
-                .spawn(move || wifi.keepalive(ssid, pass))?;
-        }
-        let improv =
-            improv::Improv::new(settings.clone(), wifi.clone(), Arc::clone(&status), provisioned);
+        // 起動時接続 + 切断検出時の自動再接続を常駐スレッドで維持する。
+        // (単発接続だと BLE との電波競合や AP 瞬断で一度切れると復帰しない)
+        wifi.spawn_keepalive(settings.clone())?;
+        let improv = improv::Improv::new(
+            settings.clone(),
+            wifi.clone(),
+            Arc::clone(&status),
+            "alc-hub-cores3",
+            "M5Stack CoreS3",
+        );
         (Some(wifi), Some(improv), coex)
     };
     #[cfg(feature = "lan")]

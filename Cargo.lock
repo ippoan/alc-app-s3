@@ -47,6 +47,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "alc-hub-atoms3-env"
+version = "0.1.0"
+dependencies = [
+ "alc-hub-common",
+ "alc-hub-core",
+ "alc-hub-drivers",
+ "alc-hub-wifi",
+ "anyhow",
+ "embuild",
+ "esp-idf-svc",
+ "log",
+]
+
+[[package]]
 name = "alc-hub-atoms3-nfc"
 version = "0.1.0"
 dependencies = [

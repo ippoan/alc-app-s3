@@ -14,7 +14,9 @@
 //! | [`install_usb_serial_jtag_rx`] / [`spawn_reader_rx`] | 同上の、受信リングの大きさを選べる版 (シリアル OTA を受ける機種が 8192 を渡す) |
 //! | [`take_line`] | 受信バッファから 1 行を切り出す (改行待ち + ゴミ捨て) |
 //! | [`spawn_reader`] | stdin を読んで行ごとにコールバックを呼ぶスレッド (`OTA SERIAL` の後は生バイトを OTA へ渡す) |
-//! | [`feed_serial_ota`] | `OTA SERIAL` の後の生バイトを OTA へ渡す (reader が行を切り出す前に呼ぶ。[`spawn_reader`] と CoreS3 の [`crate::host_link`] が共有) |
+//! | [`spawn_reader_improv`] | 同上 + 行に混じる Improv フレーム (Wi-Fi 設定) も受ける (CoreS3 と Wi-Fi 機) |
+//! | [`handle_wifi_cfg`] | `CFG GET` / `CFG SET` / `WIFI TEST` (CoreS3 と Wi-Fi 機) |
+//! | [`feed_serial_ota`] | `OTA SERIAL` の後の生バイトを OTA へ渡す (reader が行を切り出す前に呼ぶ) |
 //! | [`start_common`] | 機種固有の分岐を持たない機の入口 (上記の共通分だけを連結する) |
 //! | [`handle_common`] | 機種に依らないコマンド (PING / DEVICE / HEAP / LOG / AUTH / WS) |
 //! | [`handle_ota_serial`] | `OTA SERIAL` / `OTA CONFIRM` (シリアル OTA。確定待ちを見張る機だけが呼ぶ) |
@@ -24,6 +26,8 @@
 //! 解析そのものは `alc_hub_core::protocol::parse_line` (純粋・テスト済み) が持つ。
 //! ここは副作用 (NVS 保存・応答出力) だけを担当する。
 
+use alc_hub_core::cfg::DeviceConfig;
+use alc_hub_core::improv as improv_proto;
 use alc_hub_core::protocol::{parse_line, HostCommand, HostKind};
 use anyhow::Result;
 use esp_idf_svc::hal::delay::FreeRtos;
@@ -32,7 +36,11 @@ use std::io::Read;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use alc_hub_common::control::PairFlag;
-use alc_hub_common::{settings::Settings, status::SharedStatus};
+use alc_hub_common::{
+    settings::Settings,
+    status::{now_ms, SharedStatus},
+};
+use alc_hub_wifi::{improv::Improv, wifi::Wifi};
 
 /// 行としてバッファする最大長 (超えたら読み捨て — バイナリノイズ対策)
 pub const MAX_LINE: usize = 512;
@@ -194,6 +202,82 @@ pub fn spawn_reader_rx(
     name: &'static core::ffi::CStr,
     stack_size: usize,
     rx_bytes: usize,
+    on_line: impl FnMut(&str) + Send + 'static,
+) -> Result<()> {
+    spawn_loop(name, stack_size, rx_bytes, Frames::Text, on_line)
+}
+
+/// [`spawn_reader_rx`] の、行に混じる Improv のバイナリフレームも受ける版
+/// (Wi-Fi を持つ機と CoreS3 の [`crate::host_link`])。受信リングはシリアル OTA 用の
+/// 広い方。`improv` が `None` (Wi-Fi を起こさないビルド、#217) ならフレームは読み捨て、
+/// `EVT IMPROV_UNAVAILABLE lan` を最初の 1 回だけ出す
+pub fn spawn_reader_improv(
+    name: &'static core::ffi::CStr,
+    stack_size: usize,
+    improv: Option<Improv>,
+    on_line: impl FnMut(&str) + Send + 'static,
+) -> Result<()> {
+    let frames = Frames::Improv {
+        handler: improv,
+        unavailable_sent: false,
+    };
+    spawn_loop(name, stack_size, USB_RX_BUFFER_SERIAL_OTA_BYTES, frames, on_line)
+}
+
+/// 行のほかに受けるバイナリフレーム
+enum Frames {
+    /// 行だけ
+    Text,
+    Improv {
+        handler: Option<Improv>,
+        unavailable_sent: bool,
+    },
+}
+
+impl Frames {
+    /// バッファ先頭の Improv フレームを捌く。true = 先頭はフレームの途中で、続きを待つ
+    fn drain(&mut self, acc: &mut Vec<u8>) -> bool {
+        let Self::Improv {
+            handler,
+            unavailable_sent,
+        } = self
+        else {
+            return false;
+        };
+        while !acc.is_empty() {
+            match improv_proto::try_parse(acc) {
+                improv_proto::Frame::Packet {
+                    ptype,
+                    data,
+                    consumed,
+                } => {
+                    match handler {
+                        Some(improv) => improv.handle_packet(ptype, &data),
+                        None if !*unavailable_sent => {
+                            *unavailable_sent = true;
+                            alc_hub_common::evtlog::emit("EVT IMPROV_UNAVAILABLE lan");
+                        }
+                        None => {}
+                    }
+                    acc.drain(..consumed);
+                }
+                improv_proto::Frame::Corrupt { consumed } => {
+                    acc.drain(..consumed);
+                }
+                improv_proto::Frame::NeedMore => return true,
+                improv_proto::Frame::NotImprov => return false,
+            }
+        }
+        false
+    }
+}
+
+/// 読み出しスレッドの本体 ([`spawn_reader_rx`] と [`spawn_reader_improv`] の共通)
+fn spawn_loop(
+    name: &'static core::ffi::CStr,
+    stack_size: usize,
+    rx_bytes: usize,
+    mut frames: Frames,
     mut on_line: impl FnMut(&str) + Send + 'static,
 ) -> Result<()> {
     install_usb_serial_jtag_rx(rx_bytes);
@@ -214,6 +298,11 @@ pub fn spawn_reader_rx(
                         loop {
                             if feed_serial_ota(&mut raw, &mut acc) {
                                 break; // 続きのバイトを待つ
+                            }
+                            // シリアル OTA の生バイトより**後**に見る (イメージの中身が
+                            // Improv の印に当たりうる、Refs ippoan/alc-app#403)
+                            if frames.drain(&mut acc) {
+                                break;
                             }
                             match take_line(&mut acc) {
                                 Some(line) => {
@@ -682,6 +771,66 @@ pub fn start_common(
         log::debug!("console: unsupported command: {command:?}");
         println!("ERR UNSUPPORTED ({})", kind.label());
     })
+}
+
+/// 設定の読み書き (`CFG GET` / `CFG SET`) と Wi-Fi の接続テスト (`WIFI TEST`)。
+/// Wi-Fi を持つ機の共通実装。`wifi` が `None` のビルド (CoreS3 の `lan`、#217) は
+/// 接続テストだけを断る。`on_rotation` は画面の向きが入っていたときに呼ぶ
+/// (画面の無い機は何もしない)
+#[must_use]
+pub fn handle_wifi_cfg(
+    command: HostCommand,
+    status: &SharedStatus,
+    settings: &Settings,
+    wifi: Option<&Wifi>,
+    on_rotation: impl FnOnce(u16),
+) -> Option<HostCommand> {
+    match command {
+        // 設定エクスポート: 1 行 JSON を CFG プレフィックスで返す
+        HostCommand::CfgGet => println!("CFG {}", settings.export().to_json()),
+        // 設定インポート: パスワードは伏せて応答
+        HostCommand::CfgSet { json } => match DeviceConfig::from_json(&json) {
+            Ok(cfg) => match settings.apply(&cfg) {
+                Ok(()) => {
+                    if let Some(deg) = cfg.rotation {
+                        on_rotation(deg);
+                    }
+                    println!("OK CFG");
+                }
+                Err(e) => {
+                    log::error!("console: CFG 適用失敗: {e:?}");
+                    println!("ERR CFG: 保存に失敗しました");
+                }
+            },
+            Err(msg) => println!("ERR CFG: {msg}"),
+        },
+        // 保存済み Wi-Fi 設定での接続テスト。失敗時は原因を切り分けて返す
+        HostCommand::WifiTest => {
+            // Wi-Fi を起こさないビルド (`lan`、#217)
+            let Some(wifi) = wifi else {
+                alc_hub_common::evtlog::emit("EVT WIFI_TEST NG lan");
+                return None;
+            };
+            match settings.wifi_credentials() {
+                Some((ssid, pass)) => match wifi.connect_with_diagnosis(&ssid, &pass) {
+                    Ok(ip) => alc_hub_common::evtlog::emit(&format!("EVT WIFI_TEST OK {ip}")),
+                    Err(reason) => {
+                        wifi.mark_disconnected();
+                        if let Ok(mut st) = status.lock() {
+                            st.push_event(now_ms(), "WiFi テスト失敗");
+                        }
+                        // SSID を含むので println のまま (evtlog の例外、#215)
+                        println!("EVT WIFI_TEST NG {reason}");
+                    }
+                },
+                None => alc_hub_common::evtlog::emit(
+                    "EVT WIFI_TEST NG 保存済み Wi-Fi 設定がありません",
+                ),
+            }
+        }
+        other => return Some(other),
+    }
+    None
 }
 
 /// LAN (W5500) 専用機の `OTA <url>`。**リンクアップ前に lwip を叩くと assert

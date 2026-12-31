@@ -96,3 +96,6 @@ pub const AUTH_WORKER_URL_DEFAULT: &str = "https://auth.ippoan.org";
 
 /// cf-alc-recorder の既定 WS URL (`WS URL` コマンドで NVS 上書き可)
 pub const RECORDER_WS_URL_DEFAULT: &str = "wss://alc-recorder.ippoan.org/ws";
+
+/// 環境センサーの送り先の既定 (`ENV URL` コマンドで NVS 上書き可)
+pub const ENV_URL_DEFAULT: &str = "https://env-sensor.mtamaramu.com";

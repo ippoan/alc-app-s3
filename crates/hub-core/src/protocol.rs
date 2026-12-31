@@ -81,6 +81,8 @@ pub enum HostKind {
     Alarm,
     /// 血圧計用 PC の測定台 (`atoms3-nfc` の VoiceS3R build)
     BpStation,
+    /// 環境センサー端末 (VoiceS3R + ENV III、Wi-Fi)
+    Env,
 }
 
 impl HostKind {
@@ -93,6 +95,7 @@ impl HostKind {
             Self::Timecard => "timecard",
             Self::Alarm => "alarm",
             Self::BpStation => "bp-station",
+            Self::Env => "env",
         }
     }
 
@@ -136,6 +139,8 @@ pub enum HostCommand {
     CfgSet { json: String },
     /// 保存済み Wi-Fi 設定での接続テスト (結果は `EVT WIFI_TEST ...`)
     WifiTest,
+    /// 環境センサー端末の送り先と鍵 (`ENV URL` / `ENV TOKEN`)
+    Env(crate::env::EnvCommand),
     /// 血圧計のペアリングの受付を開く。登録は機種ごとに 1 台で、同じ機種だけを入れ替える
     /// ([`crate::bp_bonds`])。`clear` は先に BLE の全ボンドを消す (暗号化接続の復旧)
     ///
@@ -537,6 +542,7 @@ pub fn parse_line(line: &str, default_qr_timeout_ms: u64) -> Result<Option<HostC
             _ => return Err("ERR ROTATE: 0|90|180|270 が必要です".into()),
         },
         "STATUS" => HostCommand::Status,
+        "ENV" => HostCommand::Env(crate::env::EnvCommand::parse(&line[cmd.len()..])?),
         "DEVICE" => HostCommand::Device,
         "HEAP" => match it.next().map(|s| s.to_ascii_uppercase()).as_deref() {
             None => HostCommand::Heap,
@@ -1249,6 +1255,14 @@ mod tests {
     #[test]
     fn wifi_test() {
         assert_eq!(parse_line("WIFI TEST", T), Ok(Some(HostCommand::WifiTest)));
+        assert_eq!(
+            parse_line("ENV URL https://env.example.com", T),
+            Ok(Some(HostCommand::Env(crate::env::EnvCommand::Url(
+                "https://env.example.com".into()
+            ))))
+        );
+        assert!(parse_line("ENV", T).is_err());
+        assert_eq!(HostKind::Env.label(), "env");
         assert!(parse_line("WIFI", T).is_err());
         assert!(parse_line("WIFI CONNECT", T).is_err());
     }

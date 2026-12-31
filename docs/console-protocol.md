@@ -73,6 +73,7 @@ DEVICE <kind> VER=<version> [BOARD=<board>] [CAPS=<語>[,<語>…]] FLAVOR=<flav
 | `timecard` | NFC タイムカード端末 |
 | `alarm` | 警告デバイス (Atom VoiceS3R) |
 | `bp-station` | 血圧計用 PC の測定台 (`atoms3-nfc` の VoiceS3R build) |
+| `env` | 環境センサー端末 (Atom VoiceS3R + ENV III、Wi-Fi。`crates/atoms3-env`) |
 | `fp001s` | FP001S 顔・手のひら静脈端末 (RP2354A、`crates/fp001s-rp2354`。ESP ではない。USB は CDC 2 本: コンソールと FP001S の UART そのまま)。FP008 でも同じファーム。コンソールの `IR` で FP008 の赤外線近接センサーの最新の値を返す: `IR VALUE=<n> THRESHOLD=<n> CURRENT=<n> AGE_MS=<ms> IRQ=<0\|1> RAW=<10 桁の 16 進>`、心拍がまだ無ければ `IR NONE IRQ=<0\|1>` (センサーの別ポートは 9600 の 5 バイト、バイト順はマニュアルに無く big-endian とみた。IRQ はモジュールの 5 番)。`DEVICE` は `BOARD=fp008\|fp001s` を付ける (IRQ のピンを一度でも 0 と見たら fp008)。FP008 では人感 (IRQ) の立ち上がりでファームが自分で照合を送り、`EVT PRESENCE 1\|0`・`EVT VERIFY START TIMEOUT_S=<n>`・`EVT VERIFY OK ID=<id> NAME=<名前>`・`EVT VERIFY NG RESULT=<n>` をコンソールに非同期で出す (ホストが 20 秒以内に UART へ書いていたら始めない)。FP008 では表示灯もファームが動かす: 待機中は青の暗い点滅、人感で緑、人感で始めた照合が OK なら赤を 2 回点滅 (ファームの LED の命令への返事は UART の素通しのポートに流さない) |
 
 `BOARD=` は板種 (`cores3` / `cores3se`) が複数ある機種だけが足す。今のところ
@@ -97,6 +98,7 @@ CoreS3 だけ (`crates/hub-core/src/board.rs`)。板種は起動後に変わら�
 | `timecard-c6` | Station C6 (`crates/c6-station`、ESP32-C6。Vein Station から指静脈と音を除いたもの) |
 | `alarm` | 警告デバイス |
 | `bp-station` | 測定台 |
+| `env` | 環境センサー端末 |
 | `fp001s` | FP001S 端末 (`crates/fp001s-rp2354`) |
 
 `cores3-dev` は `lan` と `mem-hud` の両方を持つビルドだけが名乗る (`mem-hud` で `lan` 無しは
@@ -118,6 +120,7 @@ CoreS3 だけ (`crates/hub-core/src/board.rs`)。板種は起動後に変わら�
 | `atoms3-print` | `STATUS LAN=1 IP=192.168.x.x PRINTER=host:9100 VER=…` |
 | `timecard` | `STATUS LAN=1 IP=192.168.x.x VER=… CLOCK=1 EPOCH=…` (`vein` build は行末に ` ALARM=idle/none/-/0` を足す。下の ★) |
 | `alarm` | `STATUS alarm state=idle cause=none hb_age_ms=1200 VER=…` |
+| `env` | `STATUS WIFI=1 IP=192.168.x.x T=23.45 H=45.67 P=1013.25 QUEUED=0 SENT=12 TOKEN=1 MAC=0123456789ab VER=…` (読めない値は `-`) |
 | `bp-station` | 持たない — `ERR UNSUPPORTED (bp-station)` |
 
 ★ 警告デバイスの `STATUS alarm …` は、**かつて先頭 2 トークンで機種識別に
@@ -161,9 +164,14 @@ heartbeat を受けない機体 (キオスクの Vein Station) は武装しな�
 
 行の連結順は `spawn_reader` → `handle_common` → (`timecard` と `cores3` だけ
 `handle_ota_serial`) → `handle_omron` → `handle_pair` → 機種固有分岐 → 最後まで
-捌かれなければ `ERR UNSUPPORTED (<kind>)`。CoreS3 は Improv のバイナリフレームを
-混ぜるので `spawn_reader` の代わりに自前の reader (`host_link.rs`) を持つが、
-以降の連結は同じ。
+捌かれなければ `ERR UNSUPPORTED (<kind>)`。CoreS3 と `env` は Improv のバイナリフレームを
+混ぜるので `spawn_reader` の代わりに `spawn_reader_improv` を使い、`CFG GET` / `CFG SET` /
+`WIFI TEST` を `handle_wifi_cfg` で捌く。以降の連結は同じ。
+
+`env` だけが受けるもの: `ENV URL <https://…>` (送り先) と `ENV TOKEN <小文字 hex 64 文字>`
+(端末の鍵) と `ENV WIFI {"rev":<番号>,"wifi":{"ssid":"…","password":"…"}}` (次に試す Wi-Fi)。
+どれも `OK ENV` を返し、鍵とパスワードは応答にもログにも出さない。`ENV WIFI` は試し終えると
+`EVT ENV_WIFI rev=<番号> ok=<0|1>` を出す (送信が受理されたときだけ 1。だめなら元の Wi-Fi に戻る)。
 
 | コマンド | `handle_common` (全機種共通) |
 |---|---|
@@ -312,12 +320,13 @@ ippoan/vein-match#20)。**モジュールは実機で未確認** — 手順は
 | | ファイル |
 |---|---|
 | 行解析 (純粋・テスト済み) | [`crates/hub-core/src/protocol.rs`](../crates/hub-core/src/protocol.rs) |
-| 共通実装 (`handle_common` / `handle_ota_serial` / `feed_serial_ota` / `handle_omron` / `handle_pair` / `start_common`) | [`crates/hub-drivers/src/console.rs`](../crates/hub-drivers/src/console.rs) |
+| 共通実装 (`handle_common` / `handle_ota_serial` / `feed_serial_ota` / `handle_omron` / `handle_pair` / `handle_wifi_cfg` / `start_common`) | [`crates/hub-drivers/src/console.rs`](../crates/hub-drivers/src/console.rs) |
 | シリアル OTA の書き込み・確定・戻し (§6) | [`crates/hub-drivers/src/ota.rs`](../crates/hub-drivers/src/ota.rs) |
 | 機種の語彙 (`HostKind`: label / `AUTH TICKET` 可否 / `BOARD=` 要否) | [`crates/hub-core/src/protocol.rs`](../crates/hub-core/src/protocol.rs) の `HostKind` |
 | CoreS3 固有分 | [`crates/hub-drivers/src/host_link.rs`](../crates/hub-drivers/src/host_link.rs) |
 | 印刷ブリッジ固有分 | [`crates/atoms3-print/src/console.rs`](../crates/atoms3-print/src/console.rs) |
 | タイムカード端末固有分 | [`crates/atoms3-timecard/src/console.rs`](../crates/atoms3-timecard/src/console.rs) |
+| 環境センサー端末固有分 | [`crates/atoms3-env/src/console.rs`](../crates/atoms3-env/src/console.rs) |
 | 警告デバイス固有分 | [`crates/atoms3-alarm/src/console.rs`](../crates/atoms3-alarm/src/console.rs) |
 | 測定台 (`bp-station`) | 固有分は無し — `start_common` をそのまま呼ぶ (`crates/atoms3-nfc/src/main.rs`) |
 

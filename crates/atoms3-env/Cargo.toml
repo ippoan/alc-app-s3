@@ -1,0 +1,39 @@
+# 環境センサー端末 (Atom VoiceS3R + ENV III、Wi-Fi)。
+#
+# ビルドは `ESP_IDF_SYS_ROOT_CRATE=alc-hub-atoms3-env` を付けること (付け忘れると
+# CoreS3 の sdkconfig でビルドされ、この機では PSRAM が動かない。atoms3-alarm と同じ)。
+[package]
+name = "alc-hub-atoms3-env"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.77"
+description = "環境センサー端末 — 温度・湿度・気圧を Wi-Fi で送る"
+
+[[bin]]
+name = "alc-hub-atoms3-env"
+harness = false
+
+[dependencies]
+alc-hub-common = { path = "../hub-common" }
+alc-hub-core = { path = "../hub-core" }
+alc-hub-drivers = { path = "../hub-drivers" }
+alc-hub-wifi = { path = "../hub-wifi" }
+anyhow = "1"
+log = "0.4"
+esp-idf-svc = { version = "0.52", default-features = false, features = [
+    "native",
+    "std",
+    "alloc",
+    "binstart",
+] }
+
+[build-dependencies]
+embuild = "0.33"
+
+[package.metadata.esp-idf-sys]
+# 相対パスはワークスペースルート基準で解決される (esp-idf-sys の仕様)
+esp_idf_sdkconfig_defaults = "crates/atoms3-env/sdkconfig.defaults"
+
+# hub-drivers の ws_uplink がリンク対象に入るため (本機は使わない)。版は他機と揃える
+[[package.metadata.esp-idf-sys.extra_components]]
+remote_component = { name = "espressif/esp_websocket_client", version = "^1.5" }
