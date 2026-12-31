@@ -24,7 +24,7 @@
 //!
 //! | イベント | 意味 |
 //! |---|---|
-//! | `EVT ENV_SENSOR sht30=<0\|1> qmp6988=<0\|1>` | 見つかったセンサー (変わったときだけ) |
+//! | `EVT ENV_SENSOR sht30=<0\|1> qmp6988=<0\|1> id=<個体\|->` | 見つかったセンサー (変わったときだけ) |
 //! | `EVT ENV_SENT <件数> left=<残り>` | 受理された |
 //! | `EVT ENV_WIFI rev=<番号> ok=<0\|1>` | 次の Wi-Fi を試した結果 (SSID は出さない) |
 //! | `EVT ENV_NG <理由>` | 送れなかった (理由が変わったときだけ。鍵は出さない) |
@@ -33,9 +33,10 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use alc_hub_core::env::{
-    sht30_parse, Backlog, Identity, OtaState, Qmp6988Calib, Reading, Reply, WifiOffer, QMP6988_ADDRS, QMP6988_ID,
+    qmp6988_fingerprint, sht30_parse, sht30_serial, Backlog, Identity, OtaState, Qmp6988Calib,
+    Reading, Reply, SensorId, WifiOffer, QMP6988_ADDRS, QMP6988_ID,
     QMP6988_REG_CALIB, QMP6988_REG_DATA, QMP6988_REG_ID, QMP6988_REG_RESET, QMP6988_SETUP,
-    SHT30_ADDR, SHT30_MEASURE,
+    SHT30_ADDR, SHT30_MEASURE, SHT30_READ_SERIAL,
 };
 use alc_hub_core::uplink::{ota_guard, OtaGuard};
 use alc_hub_common::settings::Settings;
@@ -341,12 +342,21 @@ fn mac_hex() -> String {
     mac.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[derive(Clone, Copy)]
+struct Qmp {
+    addr: u8,
+    calib: Qmp6988Calib,
+    fingerprint: u32,
+}
+
 /// ENV III。どちらの石も「見つからなければ次の測定でまた探す」— 抜き挿しで戻る
 struct Sensor {
     i2c: I2cDriver<'static>,
-    qmp: Option<(u8, Qmp6988Calib)>,
-    /// 最後にイベントへ出した (SHT30, QMP6988) の有無
-    reported: Option<(bool, bool)>,
+    qmp: Option<Qmp>,
+    /// いま付いている個体。温度・湿度が読めなくなったら忘れる
+    id: Option<SensorId>,
+    /// 最後にイベントへ出した (SHT30 の有無, QMP6988 の有無, 個体)
+    reported: Option<(bool, bool, Option<SensorId>)>,
 }
 
 impl Sensor {
@@ -354,6 +364,7 @@ impl Sensor {
         Self {
             i2c,
             qmp: None,
+            id: None,
             reported: None,
         }
     }
@@ -361,20 +372,35 @@ impl Sensor {
     fn read(&mut self) -> Reading {
         let sht = self.read_sht30();
         let pressure_hpa = self.read_qmp6988();
-        let found = (sht.is_some(), self.qmp.is_some());
+        self.id = sht.and_then(|_| {
+            let serial = self.read_sht30_serial();
+            SensorId::select(self.id, serial, self.qmp.map(|q| q.fingerprint))
+        });
+        let found = (sht.is_some(), self.qmp.is_some(), self.id);
         if self.reported != Some(found) {
             self.reported = Some(found);
             evtlog::emit(&format!(
-                "EVT ENV_SENSOR sht30={} qmp6988={}",
+                "EVT ENV_SENSOR sht30={} qmp6988={} id={}",
                 u8::from(found.0),
-                u8::from(found.1)
+                u8::from(found.1),
+                found.2.map_or_else(|| "-".to_string(), SensorId::label)
             ));
         }
         Reading {
             temperature_c: sht.map(|v| v.0),
             humidity_pct: sht.map(|v| v.1),
             pressure_hpa,
+            sensor: self.id,
         }
+    }
+
+    /// 番号は毎回読む — 次の測定までの間に差し替わっても気づく
+    fn read_sht30_serial(&mut self) -> Option<u32> {
+        self.i2c.write(SHT30_ADDR, &SHT30_READ_SERIAL, I2C_TICKS).ok()?;
+        FreeRtos::delay_ms(2); // 資料の待ちは 1ms
+        let mut raw = [0u8; 6];
+        self.i2c.read(SHT30_ADDR, &mut raw, I2C_TICKS).ok()?;
+        sht30_serial(&raw)
     }
 
     fn read_sht30(&mut self) -> Option<(f32, f32)> {
@@ -389,16 +415,19 @@ impl Sensor {
         if self.qmp.is_none() {
             self.qmp = QMP6988_ADDRS.iter().find_map(|&a| self.init_qmp6988(a));
         }
-        let (addr, calib) = self.qmp?;
+        let Qmp { addr, calib, .. } = self.qmp?;
         let mut raw = [0u8; 6];
-        if self.read_reg(addr, QMP6988_REG_DATA, &mut raw).is_none() {
-            self.qmp = None; // 抜けた。次は初期化からやり直す
-            return None;
+        let hpa = self
+            .read_reg(addr, QMP6988_REG_DATA, &mut raw)
+            .and_then(|()| calib.pressure_hpa(&raw));
+        if hpa.is_none() {
+            // 抜けたか、差し替わって測定が止まっている (電源が切れると設定が消える)。次は初期化からやり直す
+            self.qmp = None;
         }
-        calib.pressure_hpa(&raw)
+        hpa
     }
 
-    fn init_qmp6988(&mut self, addr: u8) -> Option<(u8, Qmp6988Calib)> {
+    fn init_qmp6988(&mut self, addr: u8) -> Option<Qmp> {
         let mut chip = [0u8; 1];
         self.read_reg(addr, QMP6988_REG_ID, &mut chip)?;
         if chip[0] != QMP6988_ID {
@@ -415,7 +444,11 @@ impl Sensor {
             self.i2c.write(addr, &[reg, value], I2C_TICKS).ok()?;
         }
         FreeRtos::delay_ms(200); // 最初の測定と IIR の立ち上がり
-        Some((addr, Qmp6988Calib::parse(&raw)))
+        Some(Qmp {
+            addr,
+            calib: Qmp6988Calib::parse(&raw),
+            fingerprint: qmp6988_fingerprint(&raw),
+        })
     }
 
     fn read_reg(&mut self, addr: u8, reg: u8, buf: &mut [u8]) -> Option<()> {
