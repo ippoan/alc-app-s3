@@ -121,14 +121,8 @@ impl Improv {
 
     fn scan(&mut self, cmd: u8) {
         match self.wifi.scan() {
-            Ok(mut aps) => {
-                // RSSI 降順・重複 SSID 除去
-                aps.sort_by(|a, b| b.1.cmp(&a.1));
-                let mut seen = std::collections::HashSet::new();
+            Ok(aps) => {
                 for (ssid, rssi, auth) in aps {
-                    if ssid.is_empty() || !seen.insert(ssid.clone()) {
-                        continue;
-                    }
                     let rssi = rssi.to_string();
                     let auth = if auth { "YES" } else { "NO" };
                     send(&proto::build_rpc_result(cmd, &[&ssid, &rssi, auth]));

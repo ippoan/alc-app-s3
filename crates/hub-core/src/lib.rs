@@ -48,3 +48,4 @@ pub mod usb5v;
 pub mod vein;
 pub mod vitals;
 pub mod wdt_gate;
+pub mod wifi_scan;

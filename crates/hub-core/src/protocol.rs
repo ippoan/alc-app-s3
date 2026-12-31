@@ -139,6 +139,8 @@ pub enum HostCommand {
     CfgSet { json: String },
     /// 保存済み Wi-Fi 設定での接続テスト (結果は `EVT WIFI_TEST ...`)
     WifiTest,
+    /// 周りの Wi-Fi の一覧 (応答は [`crate::wifi_scan::line`])
+    WifiScan,
     /// 環境センサー端末の送り先と鍵 (`ENV URL` / `ENV TOKEN`)
     Env(crate::env::EnvCommand),
     /// 血圧計のペアリングの受付を開く。登録は機種ごとに 1 台で、同じ機種だけを入れ替える
@@ -616,7 +618,8 @@ pub fn parse_line(line: &str, default_qr_timeout_ms: u64) -> Result<Option<HostC
         },
         "WIFI" => match it.next().map(|s| s.to_ascii_uppercase()).as_deref() {
             Some("TEST") => HostCommand::WifiTest,
-            _ => return Err("ERR WIFI: TEST が必要です".into()),
+            Some("SCAN") => HostCommand::WifiScan,
+            _ => return Err("ERR WIFI: TEST|SCAN が必要です".into()),
         },
         // 測定データの WS 送信 (cf-alc-recorder)
         "WS" => match it.next().map(|s| s.to_ascii_uppercase()).as_deref() {
@@ -1255,6 +1258,7 @@ mod tests {
     #[test]
     fn wifi_test() {
         assert_eq!(parse_line("WIFI TEST", T), Ok(Some(HostCommand::WifiTest)));
+        assert_eq!(parse_line("WIFI SCAN", T), Ok(Some(HostCommand::WifiScan)));
         assert_eq!(
             parse_line("ENV URL https://env.example.com", T),
             Ok(Some(HostCommand::Env(crate::env::EnvCommand::Url(
