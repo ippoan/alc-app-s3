@@ -205,7 +205,7 @@ impl Backlog {
     }
 
     /// 古い方から `max` 件までの送信本文と、入れた件数。`wifi_result` は試し終えた Wi-Fi の
-    /// (番号, 使えたか)。**0 件でも本文は作る** —
+    /// (番号, 使えたか)、`ota` は更新の進み具合。**0 件でも本文は作る** —
     /// 測れていなくても、版の報告と更新の受け取りは続けるため
     pub fn body(
         &self,
@@ -213,6 +213,7 @@ impl Backlog {
         now_ms: u64,
         id: &Identity,
         wifi_result: Option<(u32, bool)>,
+        ota: Option<&OtaState>,
     ) -> (String, usize) {
         let samples: Vec<Value> = self
             .items
@@ -236,6 +237,7 @@ impl Backlog {
             "slot": id.slot,
             "samples": samples,
             "wifi_result": wifi_result.map(|(rev, ok)| json!({ "rev": rev, "ok": ok })),
+            "ota": ota.map(OtaState::json),
         });
         (body.to_string(), count)
     }
@@ -243,6 +245,43 @@ impl Backlog {
     /// 先頭の `count` 件が受理された
     pub fn ack(&mut self, count: usize) {
         self.items.drain(..count.min(self.items.len()));
+    }
+}
+
+/// Wi-Fi での更新の進み具合。更新中は % を、だめだったら理由を送る
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OtaState {
+    Percent(u8),
+    Failed(String),
+}
+
+impl OtaState {
+    /// 理由の長さの上限 (文字)
+    const REASON_MAX: usize = 120;
+
+    /// `ota::ProgressSink` が受け取る JSON (`{"phase":…}`) から作る
+    pub fn from_progress(payload: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(payload).ok()?;
+        match v["phase"].as_str()? {
+            "started" => Some(Self::Percent(0)),
+            "download" => {
+                let (got, total) = (v["received"].as_u64()?, v["total"].as_u64()?);
+                // 100 は再起動の直前 (`ok`) だけ
+                Some(Self::Percent((got * 100).checked_div(total)?.min(99) as u8))
+            }
+            "ok" => Some(Self::Percent(100)),
+            "error" => Some(Self::Failed(
+                v["message"].as_str()?.chars().take(Self::REASON_MAX).collect(),
+            )),
+            _ => None,
+        }
+    }
+
+    fn json(&self) -> Value {
+        match self {
+            Self::Percent(p) => json!({ "percent": p }),
+            Self::Failed(reason) => json!({ "error": reason }),
+        }
     }
 }
 
@@ -429,7 +468,7 @@ mod tests {
             b.push(u64::from(i) * 1000, reading(f32::from(i) + 0.126));
         }
         assert_eq!(b.len(), 2);
-        let (body, n) = b.body(1, 5000, &id(), Some((3, true)));
+        let (body, n) = b.body(1, 5000, &id(), Some((3, true)), Some(&OtaState::Percent(42)));
         assert_eq!(n, 1);
         let v: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["mac"], "0123456789ab");
@@ -437,6 +476,7 @@ mod tests {
         assert_eq!(v["version"], "0.1.0+abc");
         assert_eq!(v["slot"], "ota_0");
         assert_eq!(v["wifi_result"], json!({ "rev": 3, "ok": true }));
+        assert_eq!(v["ota"], json!({ "percent": 42 }));
         // 0 番は捨てられ、1 番が先頭
         assert_eq!(v["samples"][0]["seq"], 1);
         assert_eq!(v["samples"][0]["age_ms"], 4000);
@@ -445,9 +485,36 @@ mod tests {
         b.ack(1);
         assert_eq!(b.len(), 1);
         b.ack(9); // 多すぎても落ちない
-        let (body, n) = b.body(10, 0, &id(), None);
+        let (body, n) = b.body(10, 0, &id(), None, None);
         assert_eq!(n, 0);
         assert!(body.contains(r#""samples":[]"#) && body.contains(r#""wifi_result":null"#));
+    }
+
+    #[test]
+    fn ota_state_from_progress() {
+        let p = |s: &str| OtaState::from_progress(s);
+        assert_eq!(p(r#"{"phase":"started","message":"x"}"#), Some(OtaState::Percent(0)));
+        assert_eq!(
+            p(r#"{"phase":"download","received":50,"total":200}"#),
+            Some(OtaState::Percent(25))
+        );
+        assert_eq!(
+            p(r#"{"phase":"download","received":200,"total":200}"#),
+            Some(OtaState::Percent(99))
+        );
+        assert_eq!(p(r#"{"phase":"ok","bytes":1}"#), Some(OtaState::Percent(100)));
+        let long = p(&format!(r#"{{"phase":"error","message":"{}"}}"#, "あ".repeat(200)));
+        assert_eq!(long, Some(OtaState::Failed("あ".repeat(120))));
+        assert_eq!(long.unwrap().json()["error"].as_str().unwrap().chars().count(), 120);
+        // 大きさが分からない (total 0)・知らない段・壊れた行は何も言わない
+        for none in [
+            r#"{"phase":"download","received":1,"total":0}"#,
+            r#"{"phase":"x"}"#,
+            "{}",
+            "x",
+        ] {
+            assert_eq!(p(none), None, "{none}");
+        }
     }
 
     #[test]

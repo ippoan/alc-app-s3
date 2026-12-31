@@ -347,54 +347,97 @@ pub fn spawn_update(url: String, status: SharedStatus, progress: Option<Progress
     }
 }
 
+/// 途切れたあと、1 バイトも進まないまま続けてよい取り直しの回数
+const DOWNLOAD_STALLS_MAX: u32 = 5;
+
 /// firmware を GET し、もう一方の OTA スロットへストリーミング書き込みする。
 /// 完了時に boot パーティションを切り替えて書き込みバイト数を返す。
+///
+/// **途切れたら、書いた続きから取り直す** (`Range`)。Wi-Fi では 1.5MB を 1 本の接続で
+/// 取り切れないことがある (環境センサー端末の実測で、毎回違う所で途切れた)
 fn download_and_write(url: &str, progress: Option<&ProgressSink>) -> Result<usize> {
+    let mut ota = EspOta::new().context("OTA 初期化に失敗 (パーティション構成を確認)")?;
+    // 最初の応答が来てから開く (URL 誤り・HTTP 失敗では走っている image を確定しない)。
+    // 消すのは書くたびに少しずつ — 先にスロット全体を消すと、その数秒〜十数秒のあいだ
+    // 受信が止まり、開いた接続が切れやすい
+    let mut unopened = Some(&mut ota);
+    let mut slot: Option<SlotWriter> = None;
+    let mut total = 0;
+    let mut stalls = 0;
+
+    // 8KB チャンク (PSRAM) でストリーミング。失敗時は slot を drop = 破棄
+    let mut buf = vec![0u8; CHUNK];
+    let mut next_progress = PROGRESS_STEP;
+    loop {
+        let from = slot.as_ref().map_or(0, SlotWriter::written);
+        let interrupted = match open_from(url, from) {
+            Err(e) => e,
+            Ok((mut conn, size)) => {
+                if let Some(ota) = unopened.take() {
+                    total = size;
+                    slot = Some(SlotWriter::begin(ota, sys::OTA_WITH_SEQUENTIAL_WRITES)?);
+                }
+                let slot = slot.as_mut().expect("直前に開いた");
+                loop {
+                    match conn.read(&mut buf) {
+                        Ok(0) => break anyhow::anyhow!("接続が閉じた"),
+                        Err(e) => break anyhow::anyhow!("{e}"),
+                        Ok(n) => slot.write(&buf[..n])?,
+                    }
+                    let received = slot.written();
+                    if received >= next_progress {
+                        println!("EVT OTA_PROGRESS {received}/{total}");
+                        if let Some(s) = progress {
+                            s(format!(
+                                r#"{{"phase":"download","received":{received},"total":{total}}}"#
+                            ));
+                        }
+                        next_progress += PROGRESS_STEP;
+                    }
+                }
+            }
+        };
+        // 大きさの分からない配布元では、閉じた所を終わりとみなすしかない (中身は finish が検証する)
+        let written = slot.as_ref().map_or(0, SlotWriter::written);
+        if written > 0 && written >= total {
+            break;
+        }
+        stalls = if written > from { 0 } else { stalls + 1 };
+        if slot.is_none() || stalls > DOWNLOAD_STALLS_MAX {
+            return Err(interrupted.context(format!("ダウンロード中断 ({written}/{total})")));
+        }
+        alc_hub_common::evtlog::emit(&format!(
+            "EVT OTA_RESUME {written}/{total} {interrupted:#}"
+        ));
+        FreeRtos::delay_ms(2_000);
+    }
+    let slot = slot.context("応答がありません")?;
+    slot.finish()
+}
+
+/// `from` バイト目から取りにいく。返すのは接続と、イメージ全体の大きさ (不明なら 0)。
+/// 続きを頼んだのに先頭から返す配布元 (200) は、途中へ書くと壊れるので失敗にする
+fn open_from(url: &str, from: usize) -> Result<(EspHttpConnection, usize)> {
     let mut conn = EspHttpConnection::new(&HttpConfiguration {
         crt_bundle_attach: Some(sys::esp_crt_bundle_attach),
         timeout: Some(core::time::Duration::from_secs(HTTP_TIMEOUT_S)),
         ..Default::default()
     })
     .context("HTTP 接続の初期化に失敗")?;
-
-    conn.initiate_request(Method::Get, url, &[])
+    let range = format!("bytes={from}-");
+    let headers: &[(&str, &str)] = if from > 0 { &[("Range", &range)] } else { &[] };
+    conn.initiate_request(Method::Get, url, headers)
         .context("リクエスト送信に失敗")?;
     conn.initiate_response().context("応答受信に失敗")?;
-    let http_status = conn.status();
-    if http_status != 200 {
-        bail!("HTTP {http_status} (200 以外)");
+    let (status, expected) = (conn.status(), if from > 0 { 206 } else { 200 });
+    if status != expected {
+        bail!("HTTP {status} ({expected} 以外)");
     }
-    let total: usize = conn
+    let rest: usize = conn
         .header("Content-Length")
         .and_then(|v| v.parse().ok())
         .unwrap_or(0);
-
-    let mut ota = EspOta::new().context("OTA 初期化に失敗 (パーティション構成を確認)")?;
-    // (スレッド起動失敗・URL 誤り・HTTP 失敗では確定しない位置)
-    let mut slot = SlotWriter::begin(&mut ota, sys::OTA_SIZE_UNKNOWN)?;
-
-    // 8KB チャンク (PSRAM) でストリーミング。失敗時は slot を drop = 破棄
-    let mut buf = vec![0u8; CHUNK];
-    let mut next_progress = PROGRESS_STEP;
-    loop {
-        let n = match conn.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => bail!("ダウンロード中断: {e}"),
-        };
-        slot.write(&buf[..n])?;
-        let received = slot.written();
-        if received >= next_progress {
-            println!("EVT OTA_PROGRESS {received}/{total}");
-            if let Some(s) = progress {
-                s(format!(
-                    r#"{{"phase":"download","received":{received},"total":{total}}}"#
-                ));
-            }
-            next_progress += PROGRESS_STEP;
-        }
-    }
-    slot.finish()
+    Ok((conn, if rest > 0 { from + rest } else { 0 }))
 }
 
 /// もう一方の OTA スロットへの書き込み。**HTTP 版とシリアル版の共用** (Refs #279) —

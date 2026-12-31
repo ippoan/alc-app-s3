@@ -13,7 +13,8 @@
 //!
 //! 受理の返事に更新の URL があれば [`crate::ota::spawn_update`] へ渡す。新しい版は
 //! **測定が 1 回受理されたら確定**し、IP があるのに 10 分受理されなければ前の版へ戻す
-//! (判定は ws_uplink と同じ [`ota_guard`])。
+//! (判定は ws_uplink と同じ [`ota_guard`])。更新中は [`OTA_REPORT_MS`] ごとに進み具合を、
+//! 失敗したら理由を送る。
 //!
 //! # Wi-Fi の入れ替え
 //!
@@ -32,7 +33,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
 use alc_hub_core::env::{
-    sht30_parse, Backlog, Identity, Qmp6988Calib, Reading, Reply, WifiOffer, QMP6988_ADDRS, QMP6988_ID,
+    sht30_parse, Backlog, Identity, OtaState, Qmp6988Calib, Reading, Reply, WifiOffer, QMP6988_ADDRS, QMP6988_ID,
     QMP6988_REG_CALIB, QMP6988_REG_DATA, QMP6988_REG_ID, QMP6988_REG_RESET, QMP6988_SETUP,
     SHT30_ADDR, SHT30_MEASURE,
 };
@@ -54,6 +55,8 @@ const BACKLOG_CAPACITY: usize = 24 * 60;
 const BATCH: usize = 50;
 /// 送れなかったあと、次に試すまでの間隔
 const RETRY_MS: u64 = 30_000;
+/// 更新中に進み具合を送る間隔 (送信も TLS を張るので、取得の邪魔にならない程度に空ける)
+const OTA_REPORT_MS: u64 = 5_000;
 const TICK_MS: u32 = 500;
 /// I2C の 1 回の待ち [tick] (`CONFIG_FREERTOS_HZ=1000` で 100ms)
 const I2C_TICKS: u32 = 100;
@@ -114,6 +117,7 @@ pub fn start(
         last_error: String::new(),
         wifi_result: None,
         last_wifi: None,
+        ota: Arc::default(),
     };
     // TLS のハンドシェイクが載る。NVS と otadata に書くので内部RAM (name_next)
     crate::task::name_next(c"env");
@@ -138,6 +142,8 @@ struct Uplink {
     /// 最後に試した番号と結果。同じものがまた届いたら、試さずに結果を言い直す
     /// (2 つの道から届く・USB の先の画面が結果を聞き逃した)
     last_wifi: Option<(u32, bool)>,
+    /// 更新の進み具合 (書くのは OTA のスレッド)。失敗は伝えたら消す
+    ota: Arc<Mutex<Option<OtaState>>>,
 }
 
 impl Uplink {
@@ -196,6 +202,11 @@ impl Uplink {
             }
 
             if updating {
+                if has_ip && now >= next_send {
+                    // 指示は受けない (サーバーも更新中の端末には配らない)
+                    let _ = self.send();
+                    next_send = now_ms() + OTA_REPORT_MS;
+                }
                 continue;
             }
             let mut offer = wifi_rx.try_recv().ok();
@@ -210,9 +221,21 @@ impl Uplink {
                             // 今の版で受理された = 動いている版。書き込みの前に確定しておく
                             crate::ota::confirm_running_app_if_pending();
                             ota_pending = false;
-                            // spawn_update は別スレッドで ota_active を立てるまで間がある
-                            next_send = now + RETRY_MS;
-                            crate::ota::spawn_update(url, self.status.clone(), None);
+                            // 0% を先に置く — 別スレッドが ota_active を立てる前に送っても、
+                            // サーバーが重ねて配らない
+                            if let Ok(mut ota) = self.ota.lock() {
+                                *ota = Some(OtaState::Percent(0));
+                            }
+                            next_send = now + OTA_REPORT_MS;
+                            let ota = Arc::clone(&self.ota);
+                            let sink: crate::ota::ProgressSink = Arc::new(move |payload| {
+                                if let (Some(state), Ok(mut ota)) =
+                                    (OtaState::from_progress(&payload), ota.lock())
+                                {
+                                    *ota = Some(state);
+                                }
+                            });
+                            crate::ota::spawn_update(url, self.status.clone(), Some(sink));
                             continue; // Wi-Fi は次の返事でまた届く
                         }
                     }
@@ -240,12 +263,20 @@ impl Uplink {
         };
         let base = self.settings.env_url();
         let result = self.wifi_result;
-        let (body, count) = self.backlog.body(BATCH, now_ms(), &self.id, result);
+        let ota = self.ota.lock().ok().and_then(|o| o.clone());
+        let (body, count) =
+            self.backlog
+                .body(BATCH, now_ms(), &self.id, result, ota.as_ref());
         let url = format!("{base}/v1/measurements");
         match crate::http::request(Method::Post, &url, Some(&token), Some(&body)) {
             Ok((200, reply)) => {
                 self.last_error.clear();
                 self.wifi_result = None;
+                if matches!(ota, Some(OtaState::Failed(_))) {
+                    if let Ok(mut o) = self.ota.lock() {
+                        *o = None;
+                    }
+                }
                 self.backlog.ack(count);
                 let left = self.backlog.len();
                 evtlog::emit(&format!("EVT ENV_SENT {count} left={left}"));
