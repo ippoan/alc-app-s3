@@ -18,6 +18,9 @@ use crate::cfg::{DeviceConfig, WifiConfig};
 pub const SHT30_ADDR: u8 = 0x44;
 /// SHT30 の単発測定 (繰り返し精度 高・clock stretch なし)
 pub const SHT30_MEASURE: [u8; 2] = [0x24, 0x00];
+/// SHT30 のシリアル番号の読み出し (clock stretch なし)。Sensirion の資料「SHT3x Electronic Identification Code」。
+/// データシートには無く、読めない個体があってもよい作りにする ([`SensorId::select`])
+pub const SHT30_READ_SERIAL: [u8; 2] = [0x36, 0x82];
 /// QMP6988 の I2C アドレス (ENV III は 0x70。0x56 は SDO を反転した個体)
 pub const QMP6988_ADDRS: [u8; 2] = [0x70, 0x56];
 /// QMP6988 のチップ ID (レジスタ [`QMP6988_REG_ID`])
@@ -41,6 +44,50 @@ pub fn sht30_parse(raw: &[u8; 6]) -> Option<(f32, f32)> {
     let t = f32::from(u16::from_be_bytes([raw[0], raw[1]]));
     let h = f32::from(u16::from_be_bytes([raw[3], raw[4]]));
     Some((-45.0 + 175.0 * t / 65535.0, 100.0 * h / 65535.0))
+}
+
+/// SHT30 のシリアル番号の応答 6 バイト → 番号。CRC が合わない・番号が入っていない (全 0 / 全 1) なら None
+pub fn sht30_serial(raw: &[u8; 6]) -> Option<u32> {
+    if crc8(&raw[0..2]) != raw[2] || crc8(&raw[3..5]) != raw[5] {
+        return None;
+    }
+    let serial = u32::from_be_bytes([raw[0], raw[1], raw[3], raw[4]]);
+    (serial != 0 && serial != u32::MAX).then_some(serial)
+}
+
+/// センサーの個体。校正の補正値は本体でなくこれに付く (ENV III を差し替えても、前の補正をかけない)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SensorId {
+    /// SHT30 のシリアル番号
+    Sht30(u32),
+    /// 番号の読めない SHT30 の代わりに、同じ基板の QMP6988 の補正係数 (工場で 1 個ずつ書かれる) のハッシュ
+    Qmp6988(u32),
+}
+
+impl SensorId {
+    /// 今回読めたものから決める。`serial` を 1 回読み損ねただけで別の個体にしない
+    pub fn select(prev: Option<Self>, serial: Option<u32>, qmp: Option<u32>) -> Option<Self> {
+        match (serial, prev) {
+            (Some(serial), _) => Some(Self::Sht30(serial)),
+            (None, Some(Self::Sht30(_))) => prev,
+            _ => qmp.map(Self::Qmp6988).or(prev),
+        }
+    }
+
+    /// サーバーへ送る表記 (`sht30-0123abcd`)
+    pub fn label(self) -> String {
+        match self {
+            Self::Sht30(n) => format!("sht30-{n:08x}"),
+            Self::Qmp6988(n) => format!("qmp6988-{n:08x}"),
+        }
+    }
+}
+
+/// QMP6988 の補正係数の生バイト → 個体を見分ける値 (FNV-1a)
+pub fn qmp6988_fingerprint(calib: &[u8; 25]) -> u32 {
+    calib
+        .iter()
+        .fold(0x811C_9DC5, |h, b| (h ^ u32::from(*b)).wrapping_mul(0x0100_0193))
 }
 
 /// Sensirion の CRC-8 (多項式 0x31、初期値 0xFF)
@@ -138,6 +185,8 @@ pub struct Reading {
     pub temperature_c: Option<f32>,
     pub humidity_pct: Option<f32>,
     pub pressure_hpa: Option<f32>,
+    /// 温度と湿度を測った個体。分からなければ None
+    pub sensor: Option<SensorId>,
 }
 
 impl Reading {
@@ -226,6 +275,7 @@ impl Backlog {
                     "temperature_c": q.reading.temperature_c.map(round2),
                     "humidity_pct": q.reading.humidity_pct.map(round2),
                     "pressure_hpa": q.reading.pressure_hpa.map(round2),
+                    "sensor": q.reading.sensor.map(SensorId::label),
                 })
             })
             .collect();
@@ -400,6 +450,28 @@ mod tests {
         assert_eq!(sht30_parse(&[0xBE, 0xEF, 0x92, 0xBE, 0xEF, 0x93]), None);
     }
 
+    #[test]
+    fn sensor_id_prefers_serial_and_survives_a_missed_read() {
+        assert_eq!(sht30_serial(&[0xBE, 0xEF, 0x92, 0xBE, 0xEF, 0x92]), Some(0xBEEF_BEEF));
+        assert_eq!(sht30_serial(&[0xBE, 0xEF, 0x93, 0xBE, 0xEF, 0x92]), None);
+        assert_eq!(sht30_serial(&[0xBE, 0xEF, 0x92, 0xBE, 0xEF, 0x93]), None);
+        let blank = |b: u8| [b, b, crc8(&[b, b]), b, b, crc8(&[b, b])];
+        assert_eq!(sht30_serial(&blank(0)), None);
+        assert_eq!(sht30_serial(&blank(0xFF)), None);
+
+        let (sht, qmp) = (SensorId::Sht30(0xAB), SensorId::Qmp6988(2));
+        assert_eq!(SensorId::select(Some(qmp), Some(0xAB), Some(2)), Some(sht));
+        assert_eq!(SensorId::select(Some(sht), None, Some(2)), Some(sht));
+        assert_eq!(SensorId::select(None, None, Some(2)), Some(qmp));
+        assert_eq!(SensorId::select(Some(qmp), None, None), Some(qmp));
+        // 番号の無い個体どうしの差し替え
+        assert_eq!(SensorId::select(Some(qmp), None, Some(3)), Some(SensorId::Qmp6988(3)));
+        assert_eq!(SensorId::select(None, None, None), None);
+        assert_eq!(sht.label(), "sht30-000000ab");
+        assert_eq!(qmp.label(), "qmp6988-00000002");
+        assert_ne!(qmp6988_fingerprint(&REF_CALIB), qmp6988_fingerprint(&[0; 25]));
+    }
+
     /// 係数 0 のときは定数項だけが残る。負の 20bit 係数の符号拡張もここで見る
     #[test]
     fn qmp6988_calibration_layout() {
@@ -440,6 +512,7 @@ mod tests {
     fn reading(t: f32) -> Reading {
         Reading {
             temperature_c: Some(t),
+            sensor: Some(SensorId::Sht30(0xAB)),
             ..Reading::default()
         }
     }
@@ -482,6 +555,7 @@ mod tests {
         assert_eq!(v["samples"][0]["age_ms"], 4000);
         assert_eq!(v["samples"][0]["temperature_c"], 1.13);
         assert_eq!(v["samples"][0]["pressure_hpa"], Value::Null);
+        assert_eq!(v["samples"][0]["sensor"], "sht30-000000ab");
         b.ack(1);
         assert_eq!(b.len(), 1);
         b.ack(9); // 多すぎても落ちない
